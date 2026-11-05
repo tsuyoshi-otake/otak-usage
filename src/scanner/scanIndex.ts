@@ -6,6 +6,8 @@ export interface ScannedFile {
     path: string;
     size: number;
     mtimeMs: number;
+    /** Filesystem identity; 0 or undefined where the filesystem cannot provide one. */
+    ino?: number;
 }
 
 /**
@@ -139,7 +141,7 @@ export class ScanIndex {
             return undefined;
         }
         this.fileSchedule.observed(filePath, st.mtimeMs, nowMs);
-        return { path: filePath, size: st.size, mtimeMs: st.mtimeMs };
+        return { path: filePath, size: st.size, mtimeMs: st.mtimeMs, ino: st.ino };
     }
 }
 

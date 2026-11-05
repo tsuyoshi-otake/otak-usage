@@ -9,7 +9,7 @@ import {
 } from './cache';
 import { DedupeWindow, closeWindow, hasSeen, openWindow, pendingFor, remember } from './dedupe';
 import { dayKey, startOfMonth } from './period';
-import { DayBuckets, TokenUsage, UsageEvent, bucketKey, subtractUsage, totalTokens } from './types';
+import { DayBuckets, TokenUsage, UsageEvent, addUsage, bucketKey, emptyUsage, subtractUsage, totalTokens } from './types';
 import { visitNewLines } from './scanner/jsonlReader';
 import { iterClaudeFiles, parseClaudeLine } from './scanner/claudeScanner';
 import { CodexParseState, iterCodexFiles, parseCodexLine } from './scanner/codexScanner';
@@ -141,8 +141,11 @@ async function ingestFile(
     handle: LineHandler,
 ): Promise<boolean> {
     const state: FileState | undefined = cache.files[file.path];
-    // Truncated or replaced — should not happen for append-only logs.
-    const restart = !!state && state.offset > file.size;
+    // Truncated past the read head, or swapped out by an atomic rename-replace
+    // (which keeps a plausible size/mtime but changes filesystem identity).
+    const restart = !!state && (
+        state.offset > file.size ||
+        (state.ino !== undefined && !!file.ino && state.ino !== file.ino));
     if (state && !restart && state.offset === file.size) {
         // Nothing new; refresh metadata only if it drifted.
         let touched = false;
@@ -160,24 +163,57 @@ async function ingestFile(
         return touched;
     }
     const next: FileState = state ? { ...state } : { size: 0, mtimeMs: 0, offset: 0 };
-    // The dedupe window survives a restart: whatever the rewrite kept must not
-    // be counted a second time, and keys from an unrelated file cannot collide.
-    const window = openWindow(state, seenCap);
-    if (restart) {
-        next.offset = 0;
-        delete next.lastModel;
-    }
+    next.ino = file.ino;
     const transaction = new UsageTransaction(cache.days);
     let result;
-    try {
-        result = await visitNewLines(file.path, next.offset, (line) => {
-            const event = handle(line, next, window, transaction);
-            if (event) {
-                transaction.add(event);
+    let window: DedupeWindow;
+    if (restart) {
+        // A rewrite makes the old offset meaningless: replay the file with a
+        // fresh window and swap its recorded contribution for what it still
+        // contains. Reusing the bounded window here is what used to re-bill
+        // every retained record — each replayed key evicted a still-valid one
+        // before the replay reached it.
+        window = openWindow(undefined, seenCap);
+        delete next.lastModel;
+        const replayed: DayBuckets = {};
+        const replayTx = new UsageTransaction(replayed);
+        try {
+            result = await visitNewLines(file.path, 0, (line) => {
+                const event = handle(line, next, window, replayTx);
+                if (event) {
+                    replayTx.add(event);
+                }
+            });
+        } catch {
+            return false; // unreadable right now; retry next tick
+        }
+        replayTx.commit();
+        for (const [day, buckets] of Object.entries(next.contrib ?? {})) {
+            for (const [key, usage] of Object.entries(buckets)) {
+                transaction.subtract(day, key, usage);
             }
-        });
-    } catch {
-        return false; // unreadable right now; retry next tick
+        }
+        for (const [day, buckets] of Object.entries(replayed)) {
+            for (const [key, usage] of Object.entries(buckets)) {
+                transaction.addUsage(day, key, usage);
+            }
+        }
+        next.contrib = replayed;
+    } else {
+        // The dedupe window bridges adjacent appends; it never survives a
+        // whole-file replay, which is why restarts take the other branch.
+        window = openWindow(state, seenCap);
+        try {
+            result = await visitNewLines(file.path, next.offset, (line) => {
+                const event = handle(line, next, window, transaction);
+                if (event) {
+                    transaction.add(event);
+                }
+            });
+        } catch {
+            return false; // unreadable right now; retry next tick
+        }
+        transaction.applyDeltaTo(next.contrib ??= {});
     }
     // An actively written log usually ends in a partial line, so `offset` stays
     // short of `size` and this path runs every tick. Reporting a change only
@@ -191,6 +227,9 @@ async function ingestFile(
     next.offset = result.newOffset;
     if (changed) {
         closeWindow(window, next, wantPend && nowMs - file.mtimeMs <= PEND_RETENTION_MS);
+    }
+    if (next.contrib && Object.keys(next.contrib).length === 0) {
+        delete next.contrib;
     }
     transaction.commit();
     cache.files[file.path] = next;
@@ -224,10 +263,33 @@ class UsageTransaction {
         this.touch(dayKey(event.timestamp), bucketKey(event.provider, event.model));
         addEvent(this.staged, event);
     }
+    /** Add raw usage to a day/bucket already known by its keys. */
+    addUsage(day: string, key: string, usage: TokenUsage): void {
+        this.touch(day, key);
+        addUsage((this.staged[day][key] ??= emptyUsage()), usage);
+    }
     subtract(day: string, key: string, usage: TokenUsage): void {
         this.touch(day, key);
         const prior = this.staged[day][key];
         if (prior) { subtractUsage(prior, usage); }
+    }
+    /**
+     * Merge this transaction's net effect into another DayBuckets, e.g. a
+     * file's contribution record. Staged buckets are replacement values
+     * (committed + delta), so the delta is staged minus the still-committed
+     * value — call before commit().
+     */
+    applyDeltaTo(target: DayBuckets): void {
+        for (const [day, buckets] of Object.entries(this.staged)) {
+            for (const [key, usage] of Object.entries(buckets)) {
+                const t = ((target[day] ??= {})[key] ??= emptyUsage());
+                const prior = this.committed[day]?.[key];
+                if (prior) {
+                    subtractUsage(t, prior);
+                }
+                addUsage(t, usage);
+            }
+        }
     }
     commit(): void {
         for (const [day, bucket] of Object.entries(this.staged)) {

@@ -19,9 +19,12 @@ import { DayBuckets, TokenUsage } from './types';
  * v9: Claude requests above a model's prompt threshold (Haiku 5.5: 100K) carry
  * long-context counters, including cache reads and writes.
  * v10: reclassify GPT-6.1 Terra requests above 272K with long-context counters.
+ * v11: file states carry each file's own contribution to `days` plus its
+ * filesystem identity, so a truncated or replaced transcript is replayed and
+ * swapped for what it still contains instead of re-billing kept records.
  * Older caches must be re-ingested.
  */
-export const CACHE_VERSION = 10;
+export const CACHE_VERSION = 11;
 
 /**
  * A record that may still be superseded. Claude logs a streaming partial
@@ -45,6 +48,12 @@ export interface FileState {
     mtimeMs: number;
     /** Byte offset just past the last complete line already ingested. */
     offset: number;
+    /**
+     * Filesystem identity of the file at `offset`. An atomic rename-replace
+     * keeps a plausible size/mtime while changing this, which is how the swap
+     * is detected.
+     */
+    ino?: number;
     /** Codex only: model announced by the last turn_context seen in this file. */
     lastModel?: string;
     /**
@@ -56,6 +65,12 @@ export interface FileState {
     seen?: number[];
     /** The tail of `seen` that still carries supersede state (Claude only). */
     pend?: PendRecord[];
+    /**
+     * This file's own contribution to `days` (same day -> bucket -> usage
+     * shape). A rewrite replays the file in full and swaps this for what the
+     * file still contains, so retained records are never billed twice.
+     */
+    contrib?: DayBuckets;
 }
 
 export interface ScanCacheData {

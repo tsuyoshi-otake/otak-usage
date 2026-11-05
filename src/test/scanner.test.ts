@@ -6,6 +6,7 @@ import {
     FileState,
     PEND_CAP,
     PEND_RETENTION_MS,
+    SEEN_CAP_CLAUDE,
     SEEN_CAP_CODEX,
     emptyCache,
     hashKey,
@@ -534,7 +535,7 @@ suite('engine.scanAll', () => {
         assert.strictEqual(await scanAll(cache, {}, nowMs + 60_000), false);
     });
 
-    test('restarts a truncated file without recounting the records it kept', async () => {
+    test('replays a truncated file as its current content without double-billing', async () => {
         const { root, claudeDir, claudeFile } = claudeFixture();
         const nowMs = Date.now();
         const iso = new Date(nowMs).toISOString();
@@ -546,12 +547,62 @@ suite('engine.scanAll', () => {
         const day = Object.keys(cache.days)[0];
         assert.strictEqual(cache.days[day]['claude/claude-opus-4-8'].output, 30);
 
-        // Rewritten shorter: offset now points past EOF, so the file is re-read
-        // from the start. The retained record must not be billed twice.
+        // Rewritten shorter: offset now points past EOF, so the file is
+        // replayed and its contribution swapped for what it still contains.
+        // The retained record must not be billed twice, and the records the
+        // rewrite dropped stop counting.
         fs.writeFileSync(claudeFile, line(1) + '\n');
         assert.strictEqual(await scanAll(cache, { claudeDir }, nowMs), true);
-        assert.strictEqual(cache.days[day]['claude/claude-opus-4-8'].output, 30);
+        assert.strictEqual(cache.days[day]['claude/claude-opus-4-8'].output, 10);
         assert.strictEqual(cache.files[claudeFile].offset, fs.statSync(claudeFile).size);
+
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    test('a rewrite past the dedupe window does not re-bill retained records', async () => {
+        const { root, claudeDir, claudeFile } = claudeFixture();
+        const nowMs = Date.now();
+        const iso = new Date(nowMs).toISOString();
+        const line = (i: number) => claudeLine({ id: `msg_${i}`, requestId: `req_${i}`, iso, output: 10 });
+        const first = SEEN_CAP_CLAUDE + 100;
+        fs.writeFileSync(claudeFile, Array.from({ length: first }, (_, i) => line(i)).join('\n') + '\n');
+
+        const cache = emptyCache();
+        await scanAll(cache, { claudeDir }, nowMs);
+        const day = Object.keys(cache.days)[0];
+        assert.strictEqual(cache.days[day]['claude/claude-opus-4-8'].output, first * 10);
+
+        // Truncate-rewrite keeping most records: replayed keys that already
+        // aged out of the window used to be billed again, and each remember()
+        // evicted a still-valid key before the replay reached it, so every
+        // retained record ended up counted twice.
+        const kept = first - 10;
+        fs.writeFileSync(claudeFile, Array.from({ length: kept }, (_, i) => line(i)).join('\n') + '\n');
+        await scanAll(cache, { claudeDir }, nowMs);
+        assert.strictEqual(cache.days[day]['claude/claude-opus-4-8'].output, kept * 10);
+
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    test('a rename-replaced file is replayed instead of misread as an append', async () => {
+        const { root, claudeDir, claudeFile } = claudeFixture();
+        const nowMs = Date.now();
+        const iso = new Date(nowMs).toISOString();
+        const line = (id: string, output: number) => claudeLine({ id, requestId: `req_${id}`, iso, output });
+        fs.writeFileSync(claudeFile, [line('a', 10), line('b', 10), line('c', 10)].join('\n') + '\n');
+
+        const cache = emptyCache();
+        await scanAll(cache, { claudeDir }, nowMs);
+        const day = Object.keys(cache.days)[0];
+        assert.strictEqual(cache.days[day]['claude/claude-opus-4-8'].output, 30);
+
+        // Atomic replace with different content and a larger size: the old
+        // offset would land mid-file, reading the new tail as an "append".
+        const replacement = `${claudeFile}.tmp`;
+        fs.writeFileSync(replacement, [line('w', 100), line('x', 100), line('y', 100), line('z', 100)].join('\n') + '\n');
+        fs.renameSync(replacement, claudeFile);
+        await scanAll(cache, { claudeDir }, nowMs);
+        assert.strictEqual(cache.days[day]['claude/claude-opus-4-8'].output, 400);
 
         fs.rmSync(root, { recursive: true, force: true });
     });
