@@ -352,6 +352,31 @@ suite('pricing', () => {
         assert.ok(Math.abs((calcCost('gpt-6.1-sol', longUsage) ?? 0) - 1.94) < 1e-12);
     });
 
+    test('gpt-6.3-astra resolves official Standard and long-context prices (#85)', () => {
+        const p = resolvePricing('gpt-6.3-astra');
+        assert.strictEqual(p?.input, 8);
+        assert.strictEqual(p?.cachedInput, 0.4);
+        assert.strictEqual(p?.output, 40);
+        assert.strictEqual(p?.longContextThreshold, 272_000);
+        assert.strictEqual(p?.longContextInputMultiplier, 2);
+        assert.strictEqual(p?.longContextOutputMultiplier, 1.5);
+        assert.strictEqual(resolvePricing('gpt-6.3-astra-20261210')?.cachedInput, 0.4);
+        // The older Astra row is untouched.
+        assert.strictEqual(resolvePricing('gpt-6-astra')?.input, 10);
+
+        const usage = { ...emptyUsage(), input: 100_000, cachedInput: 200_000, output: 100_000 };
+        // 0.1*$8 + 0.2*$0.40 + 0.1*$40 = $4.88
+        assert.ok(Math.abs((calcCost('gpt-6.3-astra', usage) ?? 0) - 4.88) < 1e-12);
+        const longUsage = {
+            ...usage,
+            longContextInput: usage.input,
+            longContextCachedInput: usage.cachedInput,
+            longContextOutput: usage.output,
+        };
+        // Published long-context rates: 0.1*$16 + 0.2*$0.80 + 0.1*$60 = $7.76
+        assert.ok(Math.abs((calcCost('gpt-6.3-astra', longUsage) ?? 0) - 7.76) < 1e-12);
+    });
+
     test('gpt-6-astra resolves official Standard and long-context prices', () => {
         const p = resolvePricing('gpt-6-astra');
         assert.strictEqual(p?.input, 10);
@@ -569,6 +594,7 @@ suite('aggregator', () => {
         addEvent(days, ev(10, 'gpt-6.2-sol', 1, 'codex'));
         addEvent(days, ev(10, 'gpt-6.2-astra-20261118', 1, 'codex'));
         addEvent(days, ev(10, 'gpt-6-astra', 1, 'codex'));
+        addEvent(days, ev(10, 'gpt-6.3-astra', 1, 'codex'));
         addEvent(days, ev(10, 'gpt-5.6-sol-20260710', 1, 'codex'));
         addEvent(days, ev(10, 'gpt-5.5', 1_000, 'codex'));
         addEvent(days, ev(10, 'z-future-model', 10_000_000, 'codex'));
@@ -584,6 +610,7 @@ suite('aggregator', () => {
 
         const s = summarize(days, '2026-07-10');
         assert.deepStrictEqual(s.codex.models.map((row) => row.model), [
+            'gpt-6.3-astra',
             'gpt-6.2-astra-20261118',
             'gpt-6.2-sol',
             'gpt-6.1-terra',

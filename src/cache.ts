@@ -21,9 +21,11 @@ import { DayBuckets, TokenUsage } from './types';
  * v10: reclassify GPT-6.1 Terra requests above 272K with long-context counters.
  * v11: reclassify GPT-6.2 Astra/Sol requests above 272K with long-context
  * counters; they were ingested as unknown models without a threshold.
+ * v12: reclassify GPT-6.3 Astra requests above 272K with long-context counters
+ * (#85); they were scanned while the model had no pricing entry.
  * Older caches must be re-ingested.
  */
-export const CACHE_VERSION = 11;
+export const CACHE_VERSION = 12;
 
 /**
  * A record that may still be superseded. Claude logs a streaming partial
