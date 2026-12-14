@@ -31,7 +31,7 @@ const GPT_LONG_CONTEXT_PRICING = {
 /**
  * Verified against the official pricing pages:
  * - Claude prices on 2026-11-10: https://platform.claude.com/docs/en/about-claude/pricing
- * - OpenAI prices on 2026-11-18: https://developers.openai.com/api/docs/pricing
+ * - OpenAI prices on 2026-12-14: https://developers.openai.com/api/docs/pricing
  * Models no longer on the official pages use their last published prices.
  * Lookup is exact match first, then longest prefix match, so dated ids like
  * "claude-opus-4-8-20250915" or variants like "gpt-5.3-codex-spark" resolve
@@ -96,6 +96,12 @@ export const DEFAULT_PRICING: Record<string, ModelPricing> = {
     'claude-3-sonnet': { input: 3, output: 15 },
     'claude-3-haiku': { input: 0.25, output: 1.25 },
     // OpenAI (Codex CLI)
+    // GPT-6.3 Astra: official id gpt-6.3-astra, no snapshot ids listed
+    // (https://developers.openai.com/api/docs/models/gpt-6.3-astra, read
+    // 2026-12-14). Its id does not prefix-match gpt-6-astra, so without this
+    // row every turn was unpriced (#85). Above 272K input tokens the whole
+    // request bills $16 / $0.80 / $60, i.e. the shared 2x / 1.5x multipliers.
+    'gpt-6.3-astra': { input: 8, cachedInput: 0.4, output: 40, ...GPT_LONG_CONTEXT_PRICING },
     // GPT-6.2 Astra/Sol and GPT-6.1 Terra/Sol have a 5% cached-input rate; all
     // GPT-6 models below use the published 272K long-context multipliers.
     // GPT-6.2 ids need their own rows: "gpt-6.2-" prefix-matches no older entry,

@@ -2,6 +2,12 @@
 
 All notable changes to the "otak-usage" extension will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- GPT-6.3 Astra API-equivalent pricing (`gpt-6.3-astra`): $8 input / $0.40 cached input / $40 output per million tokens, with 2x input/cache and 1.5x output above 272K input tokens. Previously the model matched no entry and its usage showed no cost. Existing logs are re-ingested once to classify long-context usage. (#85)
+
 ## [1.26.24] - 2026-11-18
 
 ### Added
