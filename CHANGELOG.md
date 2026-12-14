@@ -2,7 +2,7 @@
 
 All notable changes to the "otak-usage" extension will be documented in this file.
 
-## [Unreleased]
+## [1.26.25] - 2026-12-14
 
 ### Added
 
