@@ -2,6 +2,13 @@
 
 All notable changes to the "otak-usage" extension will be documented in this file.
 
+## [1.26.27] - 2026-12-22
+
+### Fixed
+
+- Fixed inflated Codex cost estimates when a rate-limit update repeats the last token usage, a session replays older records, or a rollout is copied or moved. Separate requests with the same token counts still count when cumulative usage advances. (#77)
+- Recalculate a shortened or replaced Codex or Claude transcript from its current contents. This update rebuilds the usage cache once from local logs to correct existing estimates. (#77)
+
 ## [1.26.26] - 2026-12-22
 
 ### Added
