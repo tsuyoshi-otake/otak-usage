@@ -9,10 +9,11 @@ import {
 } from './cache';
 import { DedupeWindow, closeWindow, hasSeen, openWindow, pendingFor, remember } from './dedupe';
 import { dayKey, startOfMonth } from './period';
-import { DayBuckets, TokenUsage, UsageEvent, addUsage, bucketKey, emptyUsage, subtractUsage, totalTokens } from './types';
+import { DayBuckets, Provider, TokenUsage, UsageEvent, addUsage, bucketKey, emptyUsage, subtractUsage, totalTokens } from './types';
 import { visitNewLines } from './scanner/jsonlReader';
 import { iterClaudeFiles, parseClaudeLine } from './scanner/claudeScanner';
-import { CodexParseState, iterCodexFiles, parseCodexLine } from './scanner/codexScanner';
+import { iterCodexFiles, parseCodexLine } from './scanner/codexScanner';
+import { CodexReplay, pruneCodexHistory } from './scanner/codexReplay';
 import { ScanIndex, ScannedFile } from './scanner/scanIndex';
 
 export interface ScanTargets {
@@ -42,12 +43,13 @@ export async function scanAll(
     let changed = false;
 
     // Nothing can age out of the retained window until the month rolls over,
-    // so the two O(files) prunes run on that tick alone. Dropping the index
+    // so history cleanup can run on that tick alone. Dropping the index
     // here both clears bookkeeping for paths that just fell out of scope and
     // forces one full walk a month as a backstop against a missed listing.
     if (cache.month !== month) {
         pruneDaysBefore(cache.days, monthStartDay);
-        pruneStaleFileStates(cache, monthStartMs);
+        pruneStaleFileStates(cache, monthStartMs, monthStartDay);
+        pruneCodexHistory(cache, monthStartDay);
         index.reset();
         cache.month = month;
         changed = true;
@@ -55,90 +57,65 @@ export async function scanAll(
 
     const [claudeChanged, codexChanged] = await Promise.all([
         targets.claudeDir
-            ? scanClaudeFiles(cache, iterClaudeFiles(targets.claudeDir, monthStartMs, index, nowMs), monthStartMs, nowMs)
+            ? scanFiles(cache, 'claude', iterClaudeFiles(targets.claudeDir, monthStartMs, index, nowMs), monthStartMs, nowMs)
             : Promise.resolve(false),
         targets.codexHome
-            ? scanCodexFiles(cache, iterCodexFiles(targets.codexHome, nowMs, monthStartMs, index), monthStartMs, nowMs)
+            ? scanFiles(cache, 'codex', iterCodexFiles(targets.codexHome, nowMs, monthStartMs, index), monthStartMs, nowMs)
             : Promise.resolve(false),
     ]);
 
     return claudeChanged || codexChanged || changed;
 }
 
-async function scanClaudeFiles(cache: ScanCacheData, files: AsyncIterable<ScannedFile>, monthStartMs: number, nowMs: number): Promise<boolean> {
+async function scanFiles(
+    cache: ScanCacheData, provider: Provider, files: AsyncIterable<ScannedFile>, monthStartMs: number, nowMs: number,
+): Promise<boolean> {
     let changed = false;
     for await (const file of files) {
-        changed = (await ingestFile(cache, file, nowMs, SEEN_CAP_CLAUDE, true, (line, _state, window, transaction) => {
-            const parsed = parseClaudeLine(line);
-            if (!parsed || parsed.event.timestamp < monthStartMs) {
-                return undefined;
-            }
-            const ev = parsed.event;
-            // No dedupe key -> count as-is via the normal add path.
-            if (!parsed.dedupeKey) {
-                return ev;
-            }
-            const h = hashKey(parsed.dedupeKey);
-            const day = dayKey(ev.timestamp);
-            const bucket = bucketKey(ev.provider, ev.model);
-            if (!hasSeen(window, h)) {
-                transaction.add(ev);
-                remember(window, h, { h, d: day, b: bucket, u: { ...ev.usage } });
-                return undefined; // already added directly
-            }
-            // Same request logged again: Claude streams a partial snapshot
-            // (small output_tokens) then a final record that shares input/cache
-            // but has the complete output. Keep the larger (final) one by
-            // subtracting the earlier contribution and re-adding the final.
-            // A repeat with no supersede state left is a replayed history
-            // record, which never grows — presence alone settles it.
-            const prev = pendingFor(window, h);
-            if (prev && totalTokens(ev.usage) > totalTokens(prev.u)) {
-                transaction.subtract(prev.d, prev.b, prev.u);
-                transaction.add(ev);
-                remember(window, h, { h, d: day, b: bucket, u: { ...ev.usage } });
-            }
-            return undefined; // handled directly; never double-add
-        })) || changed;
+        changed = (await ingestFile(cache, file, nowMs, provider, monthStartMs)) || changed;
     }
     return changed;
 }
 
-async function scanCodexFiles(cache: ScanCacheData, files: AsyncIterable<ScannedFile>, monthStartMs: number, nowMs: number): Promise<boolean> {
-    let changed = false;
-    for await (const file of files) {
-        changed = (await ingestFile(cache, file, nowMs, SEEN_CAP_CODEX, false, (line, state, window) => {
-            const parseState: CodexParseState = { lastModel: state.lastModel };
-            const event = parseCodexLine(line, parseState);
-            state.lastModel = parseState.lastModel;
-            if (!event || event.timestamp < monthStartMs) {
-                return undefined;
-            }
-            // Codex has no native turn id, but a token_count duplicated across
-            // distinct lines (e.g. a turn logged twice) would otherwise be
-            // double-billed. A distinct timestamp+token tuple identifies a turn:
-            // two real turns never share a millisecond and an identical count.
-            const u = event.usage;
-            const h = hashKey(`codex:${event.timestamp}:${u.input}:${u.cachedInput}:${u.output}`);
-            if (hasSeen(window, h)) {
-                return undefined;
-            }
-            remember(window, h, undefined);
-            return event;
-        })) || changed;
+function ingestClaudeLine(line: string, window: DedupeWindow, transaction: UsageTransaction, monthStartMs: number): void {
+    const parsed = parseClaudeLine(line);
+    if (!parsed || parsed.event.timestamp < monthStartMs) {
+        return;
     }
-    return changed;
+    const ev = parsed.event;
+    // No dedupe key -> count as-is via the normal add path.
+    if (!parsed.dedupeKey) {
+        transaction.add(ev);
+        return;
+    }
+    const h = hashKey(parsed.dedupeKey);
+    const day = dayKey(ev.timestamp);
+    const bucket = bucketKey(ev.provider, ev.model);
+    if (!hasSeen(window, h)) {
+        transaction.add(ev);
+        remember(window, h, { h, d: day, b: bucket, u: { ...ev.usage } });
+        return; // already added directly
+    }
+    // Same request logged again: Claude streams a partial snapshot
+    // (small output_tokens) then a final record that shares input/cache
+    // but has the complete output. Keep the larger (final) one by
+    // subtracting the earlier contribution and re-adding the final.
+    // A repeat with no supersede state left is a replayed history
+    // record, which never grows — presence alone settles it.
+    const prev = pendingFor(window, h);
+    if (prev && totalTokens(ev.usage) > totalTokens(prev.u)) {
+        transaction.subtract(prev.d, prev.b, prev.u);
+        transaction.add(ev);
+        remember(window, h, { h, d: day, b: bucket, u: { ...ev.usage } });
+    }
 }
-
-type LineHandler = (line: string, state: FileState, window: DedupeWindow, transaction: UsageTransaction) => UsageEvent | undefined;
 
 async function ingestFile(
     cache: ScanCacheData,
     file: ScannedFile,
     nowMs: number,
-    seenCap: number,
-    wantPend: boolean,
-    handle: LineHandler,
+    provider: Provider,
+    monthStartMs: number,
 ): Promise<boolean> {
     const state: FileState | undefined = cache.files[file.path];
     // Truncated past the read head, or swapped out by an atomic rename-replace
@@ -162,33 +139,33 @@ async function ingestFile(
         }
         return touched;
     }
-    const next: FileState = state ? { ...state } : { size: 0, mtimeMs: 0, offset: 0 };
+    const next: FileState = state && !restart ? { ...state } : { size: 0, mtimeMs: 0, offset: 0 };
     next.ino = file.ino;
+    const window = openWindow(next, provider === 'claude' ? SEEN_CAP_CLAUDE : SEEN_CAP_CODEX);
+    const codex = provider === 'codex' ? new CodexReplay(cache, state, restart) : undefined;
     const transaction = new UsageTransaction(cache.days);
+    const replayed: DayBuckets = {};
+    const target = restart ? new UsageTransaction(replayed) : transaction;
     let result;
-    let window: DedupeWindow;
+    try {
+        result = await visitNewLines(file.path, next.offset, line => {
+            if (!codex) {
+                ingestClaudeLine(line, window, target, monthStartMs);
+                return;
+            }
+            const event = parseCodexLine(line, next);
+            if (event && codex.accept(event, window, next.codexSession, monthStartMs)) {
+                target.add(event);
+            }
+        });
+    } catch {
+        return false; // unreadable right now; retry next tick with the previous checkpoint
+    }
     if (restart) {
-        // A rewrite makes the old offset meaningless: replay the file with a
-        // fresh window and swap its recorded contribution for what it still
-        // contains. Reusing the bounded window here is what used to re-bill
-        // every retained record — each replayed key evicted a still-valid one
-        // before the replay reached it.
-        window = openWindow(undefined, seenCap);
-        delete next.lastModel;
-        const replayed: DayBuckets = {};
-        const replayTx = new UsageTransaction(replayed);
-        try {
-            result = await visitNewLines(file.path, 0, (line) => {
-                const event = handle(line, next, window, replayTx);
-                if (event) {
-                    replayTx.add(event);
-                }
-            });
-        } catch {
-            return false; // unreadable right now; retry next tick
-        }
-        replayTx.commit();
-        for (const [day, buckets] of Object.entries(next.contrib ?? {})) {
+        // Replacing the file's contribution as a unit keeps a long replay
+        // independent of the size of the recent snapshot window.
+        target.commit();
+        for (const [day, buckets] of Object.entries(state.contrib ?? {})) {
             for (const [key, usage] of Object.entries(buckets)) {
                 transaction.subtract(day, key, usage);
             }
@@ -200,21 +177,9 @@ async function ingestFile(
         }
         next.contrib = replayed;
     } else {
-        // The dedupe window bridges adjacent appends; it never survives a
-        // whole-file replay, which is why restarts take the other branch.
-        window = openWindow(state, seenCap);
-        try {
-            result = await visitNewLines(file.path, next.offset, (line) => {
-                const event = handle(line, next, window, transaction);
-                if (event) {
-                    transaction.add(event);
-                }
-            });
-        } catch {
-            return false; // unreadable right now; retry next tick
-        }
         transaction.applyDeltaTo(next.contrib ??= {});
     }
+    codex?.commit(next, transaction);
     // An actively written log usually ends in a partial line, so `offset` stays
     // short of `size` and this path runs every tick. Reporting a change only
     // when one actually happened keeps those ticks from re-persisting the cache.
@@ -226,7 +191,7 @@ async function ingestFile(
     next.mtimeMs = file.mtimeMs;
     next.offset = result.newOffset;
     if (changed) {
-        closeWindow(window, next, wantPend && nowMs - file.mtimeMs <= PEND_RETENTION_MS);
+        closeWindow(window, next, provider === 'claude' && nowMs - file.mtimeMs <= PEND_RETENTION_MS);
     }
     if (next.contrib && Object.keys(next.contrib).length === 0) {
         delete next.contrib;
@@ -237,15 +202,14 @@ async function ingestFile(
 }
 
 /** Drop file states whose mtime fell out of the current month (no longer listed). */
-function pruneStaleFileStates(cache: ScanCacheData, monthStartMs: number): boolean {
-    let changed = false;
+function pruneStaleFileStates(cache: ScanCacheData, monthStartMs: number, firstDay: string): void {
     for (const [p, state] of Object.entries(cache.files)) {
         if (state.mtimeMs < monthStartMs) {
             delete cache.files[p];
-            changed = true;
+        } else if (state.contrib) {
+            pruneDaysBefore(state.contrib, firstDay);
         }
     }
-    return changed;
 }
 
 /** Copy only touched buckets; a failed file never changes committed accounting. */
@@ -293,7 +257,17 @@ class UsageTransaction {
     }
     commit(): void {
         for (const [day, bucket] of Object.entries(this.staged)) {
-            Object.assign(this.committed[day] ??= {}, bucket);
+            const committed = this.committed[day] ??= {};
+            let removed = false;
+            for (const [key, usage] of Object.entries(bucket)) {
+                if (totalTokens(usage) === 0) {
+                    delete committed[key];
+                    removed = true;
+                } else {
+                    committed[key] = usage;
+                }
+            }
+            if (removed && Object.keys(committed).length === 0) { delete this.committed[day]; }
         }
     }
 }

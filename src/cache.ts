@@ -1,4 +1,4 @@
-import { DayBuckets, TokenUsage } from './types';
+import { DayBuckets, TokenUsage, UsageEvent } from './types';
 
 /**
  * v2: fast-mode Claude usage moved to "<model>-fast" buckets.
@@ -24,7 +24,8 @@ import { DayBuckets, TokenUsage } from './types';
  * v12: reclassify GPT-6.3 Astra requests above 272K with long-context counters
  * (#85); they were scanned while the model had no pricing entry.
  * v13: track each transcript's identity and contribution so a rewrite can
- * replace its previous totals. Rebuild any totals inflated by replays (#77).
+ * replace its previous totals. Index Codex usage across copied rollouts and
+ * rebuild any totals inflated by replays or rate-limit notifications (#77).
  * Older caches must be re-ingested.
  */
 export const CACHE_VERSION = 13;
@@ -59,11 +60,14 @@ export interface FileState {
     ino?: number;
     /** Codex only: model announced by the last turn_context seen in this file. */
     lastModel?: string;
+    /** Hash of the rollout's session_meta.id. Independent sessions may use identical token counts. */
+    codexSession?: number;
+    /** Exact Codex event identities, grouped for monthly eviction. No log text. */
+    codexKeys?: Record<string, number[]>;
     /**
      * hashKey() of the dedupe keys most recently ingested from this file,
-     * oldest first. A duplicate key never appears in two different files
-     * (measured: 0 of 410k keys), so presence only has to be remembered per
-     * file, and only as deep as the largest in-file gap between duplicates.
+     * oldest first. For Codex this also catches a new timestamp on a
+     * rate-limit notification carrying the same cumulative usage.
      */
     seen?: number[];
     /** The tail of `seen` that still carries supersede state (Claude only). */
@@ -80,6 +84,8 @@ export interface ScanCacheData {
     version: number;
     files: Record<string, FileState>;
     days: DayBuckets;
+    /** Only events shared by multiple rollouts need a reversible correction. */
+    codexShared?: Record<number, UsageEvent>;
     /**
      * Month (YYYY-MM) the retained day buckets belong to. Days and file states
      * can only fall out of retention when this rolls over, so the O(files)
@@ -96,8 +102,8 @@ export interface ScanCacheData {
 export const SEEN_CAP_CLAUDE = 512;
 
 /**
- * Window depth for Codex rollouts. Their dedupe key embeds the timestamp, so
- * duplicates are adjacent: the deepest measured gap is 2 records.
+ * Recent Codex snapshots in one rollout. Longer exact replays are handled
+ * separately by the retained event index.
  */
 export const SEEN_CAP_CODEX = 32;
 
@@ -120,8 +126,7 @@ export const PEND_RETENTION_MS = 30 * 60_000;
 /**
  * 53-bit digest of a dedupe key. Keys run 40-90 characters, so retaining them
  * verbatim would cost more than the map this replaces, while a 53-bit value
- * still fits a plain JSON number. Collisions only matter within one file's
- * window (<= 512 keys), where the birthday probability is ~1.5e-11.
+ * still fits a plain JSON number.
  */
 export function hashKey(key: string): number {
     let h1 = 0x811c9dc5;

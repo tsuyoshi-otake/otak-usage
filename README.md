@@ -103,9 +103,15 @@ If a provider directory is missing, that provider is skipped without blocking th
 
 ### Incremental scanning
 
-A refresh never re-reads a transcript it has already accounted for. Every file is
-tracked by size, mtime, and a byte offset, so a tick reads only the bytes appended
-since the last one, and an incomplete trailing line is left for the next pass.
+Each scan normally reads only the bytes added since the last complete line.
+If a transcript shrinks past that offset or its file identity changes, the
+scanner replaces its previous contribution with the current contents. An
+incomplete trailing line is left for the next pass.
+
+Codex can repeat the last token counts when only rate limits change. The scanner
+uses cumulative usage to recognize these notifications and counts only the
+incremental usage for each request. It keeps numeric event fingerprints for
+the current month so replayed or copied records count once across rollout files.
 
 Discovery is just as incremental. Directory listings are cached and only re-read
 when the directory's own mtime moves — which happens when a session file is
@@ -117,10 +123,9 @@ minute, so a brand-new session still shows up on the next refresh, and a full
 re-listing runs every 30 minutes as a backstop against a filesystem whose
 directory mtimes cannot be trusted.
 
-On a real 1,809-file history this makes a steady-state tick about **5x cheaper**
-than a full walk (mean 449 vs ~2,228 filesystem calls, 24 ms vs 131 ms), and the
-persisted dedupe state is **8x smaller** (1.2 MB vs 10.4 MB), cutting the
-serialization the extension does on every save.
+In a benchmark with 1,809 files, a steady-state tick used 449 filesystem
+calls on average, compared with about 2,228 for a full walk. The size of the
+saved cache depends on the number of files and distinct Codex requests this month.
 
 ### One scan, however many windows are open
 

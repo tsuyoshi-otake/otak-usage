@@ -1,4 +1,5 @@
 import * as path from 'path';
+import { hashKey } from '../cache';
 import { isLongContextRequest } from '../pricing';
 import { TokenUsage, UsageEvent } from '../types';
 import { resolveCodexModel } from './codexAutoReview';
@@ -83,17 +84,18 @@ async function* walkMonth(dir: string, minMtimeMs: number, index: ScanIndex, now
  */
 export interface CodexParseState {
     lastModel?: string;
+    codexSession?: number;
 }
 
 /**
  * Parse one rollout line. token_count events carry both total_token_usage
- * (cumulative for the session — deliberately ignored) and last_token_usage
- * (this turn only — what we accumulate). In rollout data, cached_input_tokens
+ * (session snapshot, used only to identify repeats) and last_token_usage
+ * (the incremental amount to accumulate). In rollout data, cached_input_tokens
  * is a subset of input_tokens and reasoning tokens are included in
  * output_tokens (total_tokens == input_tokens + output_tokens), so cost is
  * (input - cached) * in + cached * cachedIn + output * out.
  */
-export function parseCodexLine(line: string, state: CodexParseState): UsageEvent | undefined {
+export function parseCodexLine(line: string, state: CodexParseState): (UsageEvent & { cumulative?: number }) | undefined {
     let rec: any;
     try {
         rec = JSON.parse(line);
@@ -101,6 +103,10 @@ export function parseCodexLine(line: string, state: CodexParseState): UsageEvent
         return undefined;
     }
     const payload = rec?.payload;
+    if (rec?.type === 'session_meta' && typeof payload?.id === 'string' && payload.id) {
+        state.codexSession = hashKey(payload.id);
+        return undefined;
+    }
     if (rec?.type === 'turn_context' && typeof payload?.model === 'string') {
         state.lastModel = payload.model;
         return undefined;
@@ -143,5 +149,10 @@ export function parseCodexLine(line: string, state: CodexParseState): UsageEvent
         usage.longContextCachedInput = usage.cachedInput;
         usage.longContextOutput = usage.output;
     }
-    return { provider: 'codex', model, timestamp, usage };
+    const total = payload.info.total_token_usage;
+    const cumulative = total?.total_tokens ?? (total?.input_tokens + total?.output_tokens);
+    const event: UsageEvent = { provider: 'codex', model, timestamp, usage };
+    // Older or incomplete rollouts may have no usable cumulative counter.
+    // Keep timestamp-based deduplication for those records.
+    return Number.isSafeInteger(cumulative) && cumulative > 0 ? { ...event, cumulative } : event;
 }
