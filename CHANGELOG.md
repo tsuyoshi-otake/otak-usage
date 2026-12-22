@@ -2,6 +2,12 @@
 
 All notable changes to the "otak-usage" extension will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Claude Opus 5.6 and Claude Sonnet 5.6 pricing (`claude-opus-5-6`, `claude-sonnet-5-6`): Opus $4 input / $20 output / $5 five-minute cache write / $8 one-hour cache write / $0.20 cache read and Sonnet $2 / $10 / $2.50 / $4 / $0.10 per million tokens, plus Opus 5.6 fast-mode rates ($8 / $40, cache multipliers stacked on the fast input price). Previously they matched the older `claude-opus-5` and `claude-sonnet-5` prefixes, which overstated Opus 5.6 at $5 / $25 with $0.50 cache reads and doubled the Sonnet 5.6 cache-read rate. No re-scan is needed because costs are computed at summary time. (#87)
+
 ## [1.26.25] - 2026-12-14
 
 ### Added
