@@ -30,8 +30,8 @@ const GPT_LONG_CONTEXT_PRICING = {
 
 /**
  * Verified against the official pricing pages:
- * - Claude prices on 2026-11-10: https://platform.claude.com/docs/en/about-claude/pricing
- * - OpenAI prices on 2026-10-27: https://developers.openai.com/api/docs/pricing
+ * - Claude prices on 2026-12-22: https://platform.claude.com/docs/en/about-claude/pricing
+ * - OpenAI prices on 2026-12-14: https://developers.openai.com/api/docs/pricing
  * Models no longer on the official pages use their last published prices.
  * Lookup is exact match first, then longest prefix match, so dated ids like
  * "claude-opus-4-8-20250915" or variants like "gpt-5.3-codex-spark" resolve
@@ -55,6 +55,9 @@ export const DEFAULT_PRICING: Record<string, ModelPricing> = {
     'claude-mythos-5': { input: 10, output: 50 },
     // Claude 4.6 and later bill their full 1M context window at standard rates,
     // so no long-context premium applies.
+    // Opus 5.6 keeps Opus 5.5's rates, including the 0.05x cache-hit price.
+    // Without its own entry it would prefix-match the $5/$25 Opus 5 row (#87).
+    'claude-opus-5-6': { input: 4, output: 20, cacheRead: 0.2 },
     'claude-opus-5-5': { input: 4, output: 20, cacheRead: 0.2 },
     'claude-opus-5': { input: 5, output: 25 },
     'claude-opus-4-8': { input: 5, output: 25 },
@@ -68,14 +71,17 @@ export const DEFAULT_PRICING: Record<string, ModelPricing> = {
     // fast input price.
     'claude-fable-5-2-fast': { input: 16, output: 80, cacheRead: 0.4 },
     'claude-mythos-5-2-fast': { input: 16, output: 80, cacheRead: 0.4 },
+    'claude-opus-5-6-fast': { input: 8, output: 40, cacheRead: 0.4 },
     'claude-opus-5-5-fast': { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10, cacheWrite1h: 16 },
     'claude-opus-5-fast': { input: 10, output: 50 },
     'claude-opus-4-8-fast': { input: 10, output: 50 },
     'claude-opus-4-7-fast': { input: 30, output: 150 },
     'claude-opus-4-6-fast': { input: 30, output: 150 },
-    // Sonnet 5.5 uses standard rates throughout its 1M context window, except
-    // cache hits: like Opus 5.5 they cost 0.05x the input price ($0.10), not the
-    // generic 0.1x default that Sonnet 5 still uses (#78).
+    // Sonnet 5.6 and 5.5 use standard rates throughout their 1M context window,
+    // except cache hits: like Opus 5.6 and 5.5 they cost 0.05x the input price
+    // ($0.10), not the generic 0.1x default that Sonnet 5 still uses (#78).
+    // No Sonnet has a published fast-mode price.
+    'claude-sonnet-5-6': { input: 2, output: 10, cacheRead: 0.1 },
     'claude-sonnet-5-5': { input: 2, output: 10, cacheRead: 0.1 },
     'claude-sonnet-5': { input: 2, output: 10 },
     'claude-sonnet-4-6': { input: 3, output: 15 },
@@ -96,8 +102,18 @@ export const DEFAULT_PRICING: Record<string, ModelPricing> = {
     'claude-3-sonnet': { input: 3, output: 15 },
     'claude-3-haiku': { input: 0.25, output: 1.25 },
     // OpenAI (Codex CLI)
-    // GPT-6.1 Terra and Sol have a 5% cached-input rate; all GPT-6 models below use the
-    // published 272K long-context multipliers.
+    // GPT-6.3 Astra: official id gpt-6.3-astra, no snapshot ids listed
+    // (https://developers.openai.com/api/docs/models/gpt-6.3-astra, read
+    // 2026-12-14). Its id does not prefix-match gpt-6-astra, so without this
+    // row every turn was unpriced (#85). Above 272K input tokens the whole
+    // request bills $16 / $0.80 / $60, i.e. the shared 2x / 1.5x multipliers.
+    'gpt-6.3-astra': { input: 8, cachedInput: 0.4, output: 40, ...GPT_LONG_CONTEXT_PRICING },
+    // GPT-6.2 Astra/Sol and GPT-6.1 Terra/Sol have a 5% cached-input rate; all
+    // GPT-6 models below use the published 272K long-context multipliers.
+    // GPT-6.2 ids need their own rows: "gpt-6.2-" prefix-matches no older entry,
+    // so without them every 6.2 turn would be counted as $0 (#83).
+    'gpt-6.2-astra': { input: 8, cachedInput: 0.4, output: 40, ...GPT_LONG_CONTEXT_PRICING },
+    'gpt-6.2-sol': { input: 2, cachedInput: 0.1, output: 10, ...GPT_LONG_CONTEXT_PRICING },
     'gpt-6.1-terra': { input: 1, cachedInput: 0.05, output: 5, ...GPT_LONG_CONTEXT_PRICING },
     'gpt-6.1-sol': { input: 2, cachedInput: 0.1, output: 10, ...GPT_LONG_CONTEXT_PRICING },
     'gpt-6-luna': { input: 0.1, cachedInput: 0.01, output: 0.5, ...GPT_LONG_CONTEXT_PRICING },

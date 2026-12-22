@@ -211,6 +211,42 @@ suite('pricing', () => {
         assert.strictEqual(resolvePricing('claude-mythos-5')?.cacheRead, 1);
     });
 
+    // Published rates read from the pricing page on 2026-12-22, not from the table.
+    test('claude opus 5.6 and sonnet 5.6 resolve published prices instead of the 5.0 rows (#87)', () => {
+        const usage = {
+            ...emptyUsage(),
+            input: 1_000_000,
+            output: 1_000_000,
+            cacheRead: 1_000_000,
+            cacheWrite5m: 1_000_000,
+            cacheWrite1h: 1_000_000,
+        };
+        for (const [model, input, output, cacheWrite, cacheWrite1h, cacheRead, total] of [
+            ['claude-opus-5-6', 4, 20, 5, 8, 0.2, 37.2],
+            ['claude-opus-5-6-fast', 8, 40, 10, 16, 0.4, 74.4],
+            ['claude-sonnet-5-6', 2, 10, 2.5, 4, 0.1, 18.6],
+        ] as const) {
+            const base = model.replace(/-fast$/, '');
+            const suffix = model.slice(base.length);
+            for (const id of [model, `${base}-20261201${suffix}`, `${base}[1m]${suffix}`]) {
+                const p = resolvePricing(id);
+                assert.strictEqual(p?.input, input, id);
+                assert.strictEqual(p?.output, output, id);
+                assert.strictEqual(p?.cacheWrite, cacheWrite, id);
+                assert.strictEqual(p?.cacheWrite1h, cacheWrite1h, id);
+                assert.strictEqual(p?.cacheRead, cacheRead, id);
+                // The full 1M context window is billed at standard rates.
+                assert.strictEqual(p?.longContextThreshold, undefined, id);
+                assert.ok(Math.abs((calcCost(id, usage) ?? 0) - total) < 1e-9, id);
+            }
+        }
+        // The older generations keep their own rows.
+        assert.strictEqual(resolvePricing('claude-opus-5')?.input, 5);
+        assert.strictEqual(resolvePricing('claude-opus-5')?.cacheRead, 0.5);
+        assert.strictEqual(resolvePricing('claude-opus-5-fast')?.input, 10);
+        assert.strictEqual(resolvePricing('claude-sonnet-5')?.cacheRead, 0.2);
+    });
+
     test('claude opus 5 resolves standard, variant and fast-mode prices', () => {
         const p = resolvePricing('claude-opus-5');
         assert.strictEqual(p?.input, 5);
@@ -278,6 +314,43 @@ suite('pricing', () => {
         assert.strictEqual(resolvePricing('claude-opus-4-6-20260101-fast')?.output, 150);
     });
 
+    test('gpt-6.2-astra and gpt-6.2-sol resolve official Standard and long-context prices', () => {
+        const astra = resolvePricing('gpt-6.2-astra');
+        assert.strictEqual(astra?.input, 8);
+        assert.strictEqual(astra?.cachedInput, 0.4);
+        assert.strictEqual(astra?.output, 40);
+        assert.strictEqual(astra?.longContextThreshold, 272_000);
+        assert.strictEqual(astra?.longContextInputMultiplier, 2);
+        assert.strictEqual(astra?.longContextOutputMultiplier, 1.5);
+        const sol = resolvePricing('gpt-6.2-sol');
+        assert.strictEqual(sol?.input, 2);
+        assert.strictEqual(sol?.cachedInput, 0.1);
+        assert.strictEqual(sol?.output, 10);
+        assert.strictEqual(sol?.longContextThreshold, 272_000);
+        assert.strictEqual(sol?.longContextInputMultiplier, 2);
+        assert.strictEqual(sol?.longContextOutputMultiplier, 1.5);
+        // Dated snapshots share the explicit 6.2 entries, not GPT-6 / 6.1 rows.
+        assert.strictEqual(resolvePricing('gpt-6.2-astra-20261118')?.input, 8);
+        assert.strictEqual(resolvePricing('gpt-6.2-sol-20261118')?.cachedInput, 0.1);
+        assert.strictEqual(resolvePricing('gpt-6-astra')?.input, 10);
+
+        const usage = { ...emptyUsage(), input: 100_000, cachedInput: 200_000, output: 100_000 };
+        const longUsage = {
+            ...usage,
+            longContextInput: usage.input,
+            longContextCachedInput: usage.cachedInput,
+            longContextOutput: usage.output,
+        };
+        // Astra short: 0.1*$8 + 0.2*$0.40 + 0.1*$40 = $4.88
+        assert.ok(Math.abs((calcCost('gpt-6.2-astra', usage) ?? 0) - 4.88) < 1e-12);
+        // Astra long ($16 / $0.80 / $60): $1.60 + $0.16 + $6.00 = $7.76
+        assert.ok(Math.abs((calcCost('gpt-6.2-astra', longUsage) ?? 0) - 7.76) < 1e-12);
+        // Sol short: 0.1*$2 + 0.2*$0.10 + 0.1*$10 = $1.22
+        assert.ok(Math.abs((calcCost('gpt-6.2-sol', usage) ?? 0) - 1.22) < 1e-12);
+        // Sol long ($4 / $0.20 / $15): $0.40 + $0.04 + $1.50 = $1.94
+        assert.ok(Math.abs((calcCost('gpt-6.2-sol', longUsage) ?? 0) - 1.94) < 1e-12);
+    });
+
     test('gpt-6.1-terra resolves official prices including cached input and long context', () => {
         const p = resolvePricing('gpt-6.1-terra');
         assert.strictEqual(p?.input, 1);
@@ -313,6 +386,31 @@ suite('pricing', () => {
             longContextOutput: usage.output,
         };
         assert.ok(Math.abs((calcCost('gpt-6.1-sol', longUsage) ?? 0) - 1.94) < 1e-12);
+    });
+
+    test('gpt-6.3-astra resolves official Standard and long-context prices (#85)', () => {
+        const p = resolvePricing('gpt-6.3-astra');
+        assert.strictEqual(p?.input, 8);
+        assert.strictEqual(p?.cachedInput, 0.4);
+        assert.strictEqual(p?.output, 40);
+        assert.strictEqual(p?.longContextThreshold, 272_000);
+        assert.strictEqual(p?.longContextInputMultiplier, 2);
+        assert.strictEqual(p?.longContextOutputMultiplier, 1.5);
+        assert.strictEqual(resolvePricing('gpt-6.3-astra-20261210')?.cachedInput, 0.4);
+        // The older Astra row is untouched.
+        assert.strictEqual(resolvePricing('gpt-6-astra')?.input, 10);
+
+        const usage = { ...emptyUsage(), input: 100_000, cachedInput: 200_000, output: 100_000 };
+        // 0.1*$8 + 0.2*$0.40 + 0.1*$40 = $4.88
+        assert.ok(Math.abs((calcCost('gpt-6.3-astra', usage) ?? 0) - 4.88) < 1e-12);
+        const longUsage = {
+            ...usage,
+            longContextInput: usage.input,
+            longContextCachedInput: usage.cachedInput,
+            longContextOutput: usage.output,
+        };
+        // Published long-context rates: 0.1*$16 + 0.2*$0.80 + 0.1*$60 = $7.76
+        assert.ok(Math.abs((calcCost('gpt-6.3-astra', longUsage) ?? 0) - 7.76) < 1e-12);
     });
 
     test('gpt-6-astra resolves official Standard and long-context prices', () => {
@@ -529,7 +627,10 @@ suite('aggregator', () => {
         addEvent(days, ev(10, 'gpt-5.4', 1_000_000, 'codex'));
         addEvent(days, ev(10, 'gpt-6.1-sol', 1, 'codex'));
         addEvent(days, ev(10, 'gpt-6.1-terra', 1, 'codex'));
+        addEvent(days, ev(10, 'gpt-6.2-sol', 1, 'codex'));
+        addEvent(days, ev(10, 'gpt-6.2-astra-20261118', 1, 'codex'));
         addEvent(days, ev(10, 'gpt-6-astra', 1, 'codex'));
+        addEvent(days, ev(10, 'gpt-6.3-astra', 1, 'codex'));
         addEvent(days, ev(10, 'gpt-5.6-sol-20260710', 1, 'codex'));
         addEvent(days, ev(10, 'gpt-5.5', 1_000, 'codex'));
         addEvent(days, ev(10, 'z-future-model', 10_000_000, 'codex'));
@@ -542,9 +643,16 @@ suite('aggregator', () => {
         addEvent(days, ev(10, 'claude-fable-5-2', 1));
         addEvent(days, ev(10, 'claude-opus-4-8', 1_000));
         addEvent(days, ev(10, 'claude-opus-5', 1_000));
+        addEvent(days, ev(10, 'claude-opus-5-5', 1_000));
+        addEvent(days, ev(10, 'claude-opus-5-6', 1));
+        addEvent(days, ev(10, 'claude-sonnet-5-5', 1_000));
+        addEvent(days, ev(10, 'claude-sonnet-5-6', 1));
 
         const s = summarize(days, '2026-07-10');
         assert.deepStrictEqual(s.codex.models.map((row) => row.model), [
+            'gpt-6.3-astra',
+            'gpt-6.2-astra-20261118',
+            'gpt-6.2-sol',
             'gpt-6.1-terra',
             'gpt-6.1-sol',
             'gpt-6-astra',
@@ -558,8 +666,12 @@ suite('aggregator', () => {
             'claude-fable-5-2',
             'claude-fable-5-1',
             'claude-fable-5',
+            'claude-opus-5-6',
+            'claude-opus-5-5',
             'claude-opus-5',
             'claude-opus-4-8',
+            'claude-sonnet-5-6',
+            'claude-sonnet-5-5',
             'claude-haiku-5-5',
             'claude-haiku-4-5',
         ]);

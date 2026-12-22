@@ -19,12 +19,15 @@ import { DayBuckets, TokenUsage } from './types';
  * v9: Claude requests above a model's prompt threshold (Haiku 5.5: 100K) carry
  * long-context counters, including cache reads and writes.
  * v10: reclassify GPT-6.1 Terra requests above 272K with long-context counters.
- * v11: file states carry each file's own contribution to `days` plus its
- * filesystem identity, so a truncated or replaced transcript is replayed and
- * swapped for what it still contains instead of re-billing kept records.
+ * v11: reclassify GPT-6.2 Astra/Sol requests above 272K with long-context
+ * counters; they were ingested as unknown models without a threshold.
+ * v12: reclassify GPT-6.3 Astra requests above 272K with long-context counters
+ * (#85); they were scanned while the model had no pricing entry.
+ * v13: track each transcript's identity and contribution so a rewrite can
+ * replace its previous totals. Rebuild any totals inflated by replays (#77).
  * Older caches must be re-ingested.
  */
-export const CACHE_VERSION = 11;
+export const CACHE_VERSION = 13;
 
 /**
  * A record that may still be superseded. Claude logs a streaming partial
