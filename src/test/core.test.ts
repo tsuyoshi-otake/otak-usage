@@ -211,6 +211,42 @@ suite('pricing', () => {
         assert.strictEqual(resolvePricing('claude-mythos-5')?.cacheRead, 1);
     });
 
+    // Published rates read from the pricing page on 2026-12-22, not from the table.
+    test('claude opus 5.6 and sonnet 5.6 resolve published prices instead of the 5.0 rows (#87)', () => {
+        const usage = {
+            ...emptyUsage(),
+            input: 1_000_000,
+            output: 1_000_000,
+            cacheRead: 1_000_000,
+            cacheWrite5m: 1_000_000,
+            cacheWrite1h: 1_000_000,
+        };
+        for (const [model, input, output, cacheWrite, cacheWrite1h, cacheRead, total] of [
+            ['claude-opus-5-6', 4, 20, 5, 8, 0.2, 37.2],
+            ['claude-opus-5-6-fast', 8, 40, 10, 16, 0.4, 74.4],
+            ['claude-sonnet-5-6', 2, 10, 2.5, 4, 0.1, 18.6],
+        ] as const) {
+            const base = model.replace(/-fast$/, '');
+            const suffix = model.slice(base.length);
+            for (const id of [model, `${base}-20261201${suffix}`, `${base}[1m]${suffix}`]) {
+                const p = resolvePricing(id);
+                assert.strictEqual(p?.input, input, id);
+                assert.strictEqual(p?.output, output, id);
+                assert.strictEqual(p?.cacheWrite, cacheWrite, id);
+                assert.strictEqual(p?.cacheWrite1h, cacheWrite1h, id);
+                assert.strictEqual(p?.cacheRead, cacheRead, id);
+                // The full 1M context window is billed at standard rates.
+                assert.strictEqual(p?.longContextThreshold, undefined, id);
+                assert.ok(Math.abs((calcCost(id, usage) ?? 0) - total) < 1e-9, id);
+            }
+        }
+        // The older generations keep their own rows.
+        assert.strictEqual(resolvePricing('claude-opus-5')?.input, 5);
+        assert.strictEqual(resolvePricing('claude-opus-5')?.cacheRead, 0.5);
+        assert.strictEqual(resolvePricing('claude-opus-5-fast')?.input, 10);
+        assert.strictEqual(resolvePricing('claude-sonnet-5')?.cacheRead, 0.2);
+    });
+
     test('claude opus 5 resolves standard, variant and fast-mode prices', () => {
         const p = resolvePricing('claude-opus-5');
         assert.strictEqual(p?.input, 5);
@@ -607,6 +643,10 @@ suite('aggregator', () => {
         addEvent(days, ev(10, 'claude-fable-5-2', 1));
         addEvent(days, ev(10, 'claude-opus-4-8', 1_000));
         addEvent(days, ev(10, 'claude-opus-5', 1_000));
+        addEvent(days, ev(10, 'claude-opus-5-5', 1_000));
+        addEvent(days, ev(10, 'claude-opus-5-6', 1));
+        addEvent(days, ev(10, 'claude-sonnet-5-5', 1_000));
+        addEvent(days, ev(10, 'claude-sonnet-5-6', 1));
 
         const s = summarize(days, '2026-07-10');
         assert.deepStrictEqual(s.codex.models.map((row) => row.model), [
@@ -626,8 +666,12 @@ suite('aggregator', () => {
             'claude-fable-5-2',
             'claude-fable-5-1',
             'claude-fable-5',
+            'claude-opus-5-6',
+            'claude-opus-5-5',
             'claude-opus-5',
             'claude-opus-4-8',
+            'claude-sonnet-5-6',
+            'claude-sonnet-5-5',
             'claude-haiku-5-5',
             'claude-haiku-4-5',
         ]);
