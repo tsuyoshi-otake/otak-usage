@@ -33,6 +33,11 @@ export interface UsageEvent {
 /** days["YYYY-MM-DD"]["provider/model"] -> accumulated TokenUsage */
 export type DayBuckets = Record<string, Record<string, TokenUsage>>;
 
+/** Check transcript counters before arithmetic can coerce strings or round them. */
+export function isTokenCount(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
 export function emptyUsage(): TokenUsage {
     return {
         input: 0,

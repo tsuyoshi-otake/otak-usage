@@ -208,17 +208,21 @@ suite('domain quality: requirement-derived examples', () => {
 
 suite('domain quality: deterministic properties', () => {
     test('usage addition matches the oracle and subtraction reverses it', () => {
+        const counters = {
+            LCI: 'longContextInput', LCC: 'longContextCachedInput', LCO: 'longContextOutput',
+            LCR: 'longContextCacheRead', LCW5: 'longContextCacheWrite5m', LCW1: 'longContextCacheWrite1h',
+        } as const;
         checkProperty('usage-add-subtract', fc.property(usageArbitrary, usageArbitrary, (left, right) => {
+            for (const [id, field] of Object.entries(counters)) {
+                c2.record(`T-${id}-TARGET`, left[field] !== undefined);
+                c2.record(`T-${id}-SOURCE`, right[field] !== undefined);
+            }
             const target = { ...left };
             addUsage(target, right);
             assert.deepStrictEqual(normalized(target), normalized(requirementAdd(left, right)));
             subtractUsage(target, right);
             assert.deepStrictEqual(normalized(target), normalized(left));
         }));
-        for (const id of ['T-LCI-TARGET', 'T-LCI-SOURCE', 'T-LCC-TARGET', 'T-LCC-SOURCE', 'T-LCO-TARGET', 'T-LCO-SOURCE',
-            'T-LCR-TARGET', 'T-LCR-SOURCE', 'T-LCW5-TARGET', 'T-LCW5-SOURCE', 'T-LCW1-TARGET', 'T-LCW1-SOURCE']) {
-            c2.record(id, true, false);
-        }
     });
 
     test('display token total excludes long-context classification fields', () => {
@@ -261,7 +265,7 @@ suite('domain quality: atomic-condition C2', () => {
         c2.assertComplete();
         const report = c2.report();
         assert.strictEqual(report.percent, 100);
-        const target = path.resolve('docs/verification/evidence/c2-latest.json');
+        const target = path.resolve(process.env.DOMAIN_C2_EVIDENCE_DIR ?? 'docs/verification/evidence', 'c2-latest.json');
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.writeFileSync(target, `${JSON.stringify({ schemaVersion: 1, generatedAtUtc: new Date().toISOString(), ...report }, null, 2)}\n`, 'utf8');
     });

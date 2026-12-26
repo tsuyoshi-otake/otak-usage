@@ -70,6 +70,64 @@ function claudeFixture(): { root: string; claudeDir: string; claudeFile: string 
     return { root, claudeDir, claudeFile: path.join(projectDir, 's1.jsonl') };
 }
 
+suite('transcript counter validation', () => {
+    const iso = '2026-06-10T03:00:00.000Z';
+    const state = { lastModel: 'unknown-model' };
+
+    test('rejects invalid Claude input, output, cache reads and both forms of cache writes', () => {
+        const rec = JSON.parse(claudeLine({ id: 'm', requestId: 'r', iso }));
+        for (const usage of [
+            { input_tokens: '123' },
+            { output_tokens: -1 },
+            { cache_read_input_tokens: 0.5 },
+            { cache_creation_input_tokens: Number.MAX_SAFE_INTEGER + 1 },
+            { cache_creation: { ephemeral_5m_input_tokens: false } },
+            { cache_creation: { ephemeral_1h_input_tokens: '42' } },
+        ]) {
+            rec.message.usage = usage;
+            assert.strictEqual(parseClaudeLine(JSON.stringify(rec)), undefined);
+        }
+    });
+
+    test('rejects invalid Codex counters before subtracting or capping cached input', () => {
+        const rec = JSON.parse(codexTokenCount(iso, 20, 10, 5));
+        for (const usage of [
+            { input_tokens: '123' },
+            { output_tokens: -1 },
+            { cached_input_tokens: 0.5 },
+            { cached_input_tokens: Number.MAX_SAFE_INTEGER + 1 },
+            { cached_input_tokens: '25' },
+        ]) {
+            rec.payload.info.last_token_usage = usage;
+            assert.strictEqual(parseCodexLine(JSON.stringify(rec), state), undefined);
+        }
+    });
+
+    test('rejects numeric overflow even in syntactically valid JSON', () => {
+        const overflow = (line: string) => line.replace(/"output_tokens":\d+/g, '"output_tokens":1e400');
+        assert.strictEqual(parseClaudeLine(overflow(claudeLine({ id: 'm', requestId: 'r', iso }))), undefined);
+        assert.strictEqual(parseCodexLine(overflow(codexTokenCount(iso, 20, 10, 5)), state), undefined);
+    });
+
+    test('keeps unpriced models and zeroes missing or null optional counters', () => {
+        const claude = JSON.parse(claudeLine({ id: 'm', requestId: 'r', iso, model: state.lastModel }));
+        claude.message.usage = { input_tokens: 12, cache_read_input_tokens: null };
+        const event = parseClaudeLine(JSON.stringify(claude))?.event;
+        assert.strictEqual(event?.model, state.lastModel);
+        assert.strictEqual(event?.usage.cacheRead, 0);
+        assert.strictEqual(event?.usage.output, 0);
+
+        const codex = JSON.parse(codexTokenCount(iso, 12, 0, 0));
+        codex.payload.info.last_token_usage = { input_tokens: 12, cached_input_tokens: null };
+        codex.payload.info.total_token_usage = { input_tokens: { toString: 1 }, output_tokens: 2 };
+        const turn = parseCodexLine(JSON.stringify(codex), state);
+        assert.strictEqual(turn?.model, state.lastModel);
+        assert.strictEqual(turn?.usage.input, 12);
+        assert.strictEqual(turn?.usage.output, 0);
+        assert.strictEqual(turn?.cumulative, undefined);
+    });
+});
+
 suite('parseClaudeLine', () => {
     test('extracts model, tokens, cache breakdown, and dedupe key', () => {
         const r = parseClaudeLine(claudeLine({ id: 'msg_1', requestId: 'req_1', iso: '2026-06-10T03:00:00.000Z' }));
@@ -384,6 +442,43 @@ suite('jsonlReader', () => {
 });
 
 suite('engine.scanAll', () => {
+    test('skips invalid counters and non-string timestamps between valid records for both providers', async () => {
+        const { root, claudeDir, claudeFile } = claudeFixture();
+        try {
+            const now = new Date();
+            const iso = now.toISOString();
+            const invalidTime = { toString: 1 };
+            const claude = (id: string) => claudeLine({ id, requestId: id, iso, output: 10 });
+            fs.writeFileSync(claudeFile, [
+                claude('a'),
+                claude('b').replace('"output_tokens":10', '"output_tokens":"10"'),
+                JSON.stringify({ ...JSON.parse(claude('c')), timestamp: invalidTime }),
+                claude('d'),
+            ].join('\n') + '\n');
+
+            const codexHome = path.join(root, 'codex');
+            const month = String(now.getMonth() + 1).padStart(2, '0');
+            const dayDir = path.join(codexHome, 'sessions', String(now.getFullYear()), month, '01');
+            fs.mkdirSync(dayDir, { recursive: true });
+            fs.writeFileSync(path.join(dayDir, 'rollout-invalid.jsonl'), [
+                JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-5.5' } }),
+                codexTokenCount(iso, 100, 30, 10),
+                codexTokenCount(iso, 100, -1, 20),
+                JSON.stringify({ ...JSON.parse(codexTokenCount(iso, 100, 30, 30)), timestamp: invalidTime }),
+                codexTokenCount(iso, 100, 30, 40),
+            ].join('\n') + '\n');
+
+            const cache = emptyCache();
+            await scanAll(cache, { claudeDir, codexHome }, now.getTime());
+            const day = Object.values(cache.days)[0];
+            assert.strictEqual(day['claude/claude-opus-4-8'].output, 20);
+            assert.strictEqual(day['codex/gpt-5.5'].input, 140);
+            assert.strictEqual(day['codex/gpt-5.5'].output, 50);
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+    });
+
     test('full + incremental scan over claude and codex fixtures with dedupe', async () => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'otak-usage-eng-'));
         const nowMs = Date.now();

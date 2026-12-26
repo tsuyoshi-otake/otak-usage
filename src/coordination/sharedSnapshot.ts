@@ -1,3 +1,4 @@
+import { isDayBuckets } from '../cache';
 import { CredentialStatus } from '../claudeCredentials';
 import { ProviderLimits } from '../limits';
 import { RtkStats } from '../rtk';
@@ -36,7 +37,7 @@ export interface SharedSnapshot {
 
 export function isSharedSnapshot(raw: unknown): raw is SharedSnapshot {
     const s = raw as SharedSnapshot | undefined;
-    return !!s && typeof s === 'object' &&
+    return !!s && typeof s === 'object' && !Array.isArray(s) &&
         s.version === SNAPSHOT_VERSION &&
         typeof s.updatedAtMs === 'number' && Number.isFinite(s.updatedAtMs) &&
         typeof s.leader === 'string' && s.leader !== '' &&
@@ -44,37 +45,6 @@ export function isSharedSnapshot(raw: unknown): raw is SharedSnapshot {
         typeof s.codexAvailable === 'boolean' &&
         isDayBuckets(s.days) &&
         (!s.fence || isLeaseFence(s.fence));
-}
-
-/**
- * Reject a malformed `days` outright instead of letting a bad number reach the
- * arithmetic in `summarize()`, where it would surface as a `NaN` cost with no
- * hint of where it came from.
- */
-function isDayBuckets(raw: unknown): raw is DayBuckets {
-    if (!isRecord(raw)) {
-        return false;
-    }
-    for (const bucket of Object.values(raw)) {
-        if (!isRecord(bucket)) {
-            return false;
-        }
-        for (const usage of Object.values(bucket)) {
-            if (!isRecord(usage)) {
-                return false;
-            }
-            for (const value of Object.values(usage)) {
-                if (typeof value !== 'number' || !Number.isFinite(value)) {
-                    return false;
-                }
-            }
-        }
-    }
-    return true;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /** The published snapshot, or undefined when there is none or it is unusable. */

@@ -18,8 +18,8 @@ import { writeFileAtomic, writeTextFileIfChanged } from './coordination/atomicFi
 import { allowInPlaceCommit } from './coordination/inPlaceCommit';
 import { HEARTBEAT_MS, LeaderLock } from './coordination/leaderLock';
 import { alertSnoozePathFor, readAlertSnooze, writeAlertSnooze } from './coordination/alertSnooze';
-import { FENCED_CACHE_PREFIX, fencedCacheGroupPrefix, fencedCacheKey, makeFencedCacheRecord, readFencedCacheRecord } from './coordination/fencedCache';
-import { groupKey, lockPathFor, snapshotPathFor } from './coordination/group';
+import { fencedCacheGroupPrefix, fencedCacheKey, makeFencedCacheRecord, readFencedCacheRecord } from './coordination/fencedCache';
+import { groupKey, lockPathFor, managedFileKey, snapshotPathFor } from './coordination/group';
 import { SNAPSHOT_VERSION, SharedSnapshot, readFencedSnapshot, writeFencedSnapshot } from './coordination/sharedSnapshot';
 import { ScanIndex } from './scanner/scanIndex';
 import { ScanQueue } from './scanner/scanQueue';
@@ -33,6 +33,7 @@ import { RtkStats, fetchRtkStats } from './rtk';
 import { SettingsStore } from './settingsStore';
 import { TelemetryConfig, TelemetryMetric, exportTelemetry } from './telemetry';
 import { DayBuckets, Provider } from './types';
+import { USAGE_POLL_INTERVAL_MS } from './usagePolling';
 
 const CACHE_KEY = 'otakUsage.scanCache';
 const DAILY_ALERT_STATE_KEY = 'otakUsage.dailyAlertState';
@@ -126,6 +127,8 @@ class UsageController implements vscode.Disposable {
     private readonly statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
     private timer: NodeJS.Timeout | undefined;
     private cache: ScanCacheData = emptyCache();
+    private cacheNeedsSave = false;
+    private disposed = false;
     /** Directory listings and stat backoff, kept across ticks; see scanIndex.ts. */
     private scanIndex = new ScanIndex();
     private scanning = false;
@@ -140,10 +143,14 @@ class UsageController implements vscode.Disposable {
     /** Scanning, network calls, alerts and telemetry belong to the leader alone. */
     private leader = false;
     private roleTimer: NodeJS.Timeout | undefined;
+    private coordinationReady: Promise<void> | undefined;
+    private heartbeatPending = false;
     private roleQueue: Promise<void> = Promise.resolve();
     /** Day buckets published by the leader; what a follower renders from. */
     private sharedDays: DayBuckets = {};
     private lastPublished = '';
+    private publishing = false;
+    private publishPending = false;
     private rtkFetching = false;
     private initialScanDone = false;
     private focused = true;
@@ -220,7 +227,6 @@ class UsageController implements vscode.Disposable {
     start(): void {
         this.statusBarItem.command = 'otak-usage.cycleStatusBarView';
         this.context.subscriptions.push(this.statusBarItem);
-        this.loadCache();
         this.loadDailyAlertState();
         this.loadLimitAlertState();
         this.statusBarItem.text = '$(loading~spin) usage';
@@ -240,6 +246,18 @@ class UsageController implements vscode.Disposable {
                     // could only keep in memory.
                     this.settings.reconcile((key) => e.affectsConfiguration(`otakUsage.${key}`));
                     this.restartTimer();
+                    if (e.affectsConfiguration('otakUsage.claudeConfigDir') || e.affectsConfiguration('otakUsage.codexHome')) {
+                        // Wait for the new group's lease before touching its files.
+                        if (this.lockGroup && this.lockGroup !== this.configuredGroup()) {
+                            this.resetGroup();
+                            void this.tick();
+                            return;
+                        }
+                    }
+                    if (e.affectsConfiguration('otakUsage.showRateLimits') && !this.config().get('showRateLimits', true)) {
+                        this.clearLimits();
+                        void this.maybeDefaultToLimitsMode().catch(err => console.error('otak-usage: saving the limits opt-out failed', err));
+                    }
                     void this.renderAndCheckAlert();
                 }
                 // Only the leader reconciles the provider config files, so N
@@ -288,7 +306,8 @@ class UsageController implements vscode.Disposable {
                 }
             }),
         );
-        void this.startCoordination();
+        this.coordinationReady = this.startCoordination();
+        void this.tick();
         void this.warnAboutUnscannedRemote();
         this.restartTimer();
     }
@@ -350,6 +369,8 @@ class UsageController implements vscode.Disposable {
     }
 
     dispose(): void {
+        this.disposed = true;
+        this.leader = false;
         this.stopTimer();
         if (this.roleTimer) {
             clearInterval(this.roleTimer);
@@ -376,7 +397,12 @@ class UsageController implements vscode.Disposable {
     private async startCoordination(): Promise<void> {
         // Before any window can reconcile config.toml or settings.json, so the
         // leader's activation sync already writes the migrated values.
-        await this.ensureContextDefaultsMigrated();
+        try {
+            await this.ensureContextDefaultsMigrated();
+        } catch (err) {
+            console.error('otak-usage: could not finish context defaults migration', err);
+        }
+        if (this.disposed) { return; }
         try {
             const dir = this.context.globalStorageUri.fsPath;
             await fsp.mkdir(dir, { recursive: true });
@@ -384,8 +410,8 @@ class UsageController implements vscode.Disposable {
         } catch (err) {
             console.error('otak-usage: global storage unavailable; scanning without a leader', err);
         }
+        if (this.disposed) { return; }
         this.roleTimer = setInterval(() => void this.pollRole(), HEARTBEAT_MS);
-        await this.tick();
     }
 
     /**
@@ -394,12 +420,16 @@ class UsageController implements vscode.Disposable {
      * that inherits the role starts working without waiting for its next tick.
      */
     private async pollRole(): Promise<void> {
+        if (this.heartbeatPending || this.disposed) { return; }
+        this.heartbeatPending = true;
         const wasLeader = this.leader;
         try {
             await this.ensureRole(Date.now());
         } catch (err) {
             console.error('otak-usage: leader heartbeat failed', err);
             return;
+        } finally {
+            this.heartbeatPending = false;
         }
         if (this.leader && !wasLeader) {
             await this.tick();
@@ -456,9 +486,11 @@ class UsageController implements vscode.Disposable {
 
     private restartTimer(): void {
         this.stopTimer();
-        const seconds = Math.max(10, this.config().get<number>('updateIntervalSeconds', 60));
+        const configured = this.config().get<number>('updateIntervalSeconds', 60);
+        const seconds = Number.isFinite(configured) ? Math.max(10, configured) : 60;
         // Halve the polling rate while the window is unfocused.
-        const intervalMs = seconds * 1000 * (this.focused ? 1 : 2);
+        // Node maps an overflowing timer delay to 1 ms.
+        const intervalMs = Math.min(2_147_483_647, seconds * 1000 * (this.focused ? 1 : 2));
         this.timer = setInterval(() => void this.tick(), intervalMs);
     }
 
@@ -470,11 +502,8 @@ class UsageController implements vscode.Disposable {
     }
 
     private async resolveTargets(): Promise<ResolvedTargets> {
-        const config = this.config();
-        const claudeDir = firstNonEmpty(config.get<string>('claudeConfigDir'), process.env.CLAUDE_CONFIG_DIR)
-            ?? path.join(os.homedir(), '.claude');
-        const codexHome = firstNonEmpty(config.get<string>('codexHome'), process.env.CODEX_HOME)
-            ?? path.join(os.homedir(), '.codex');
+        const claudeDir = this.claudeConfigDir();
+        const codexHome = this.codexHomeDir();
         const [claudeAvailable, codexAvailable] = await Promise.all([dirExists(claudeDir), dirExists(codexHome)]);
         return {
             claudeDir: claudeAvailable ? claudeDir : undefined,
@@ -944,27 +973,48 @@ class UsageController implements vscode.Disposable {
         }
     }
 
+    /**
+     * Older installations kept one backup/flag without a path. Adopt it
+     * once for the user configuration, never for a workspace override.
+     * Persist the scoped copy first so a failed migration remains retryable.
+     */
+    private async optimizationStateKey(prefix: string, file: string, setting: 'claudeConfigDir' | 'codexHome'): Promise<string> {
+        const key = managedFileKey(prefix, file);
+        const state = this.context.globalState;
+        const legacy = state.get<unknown>(prefix);
+        if (legacy !== undefined) {
+            const inspected = this.config().inspect<string>(setting);
+            if (inspected?.workspaceValue === undefined && inspected?.workspaceFolderValue === undefined) {
+                if (state.get(key) === undefined) {
+                    await state.update(key, legacy);
+                }
+                await state.update(prefix, undefined);
+            }
+        }
+        return key;
+    }
+
     private async performClaudeOptimizeSync(showStatus: boolean, requireFence: boolean): Promise<boolean> {
         if (!(await this.allowManagedFileCommit(requireFence))) {
             return false;
         }
         const config = this.config();
         const desired = config.get<boolean>('optimizeClaudeContext', true);
-        const rawOwnership = this.context.globalState.get<unknown>(CLAUDE_OPTIMIZE_OWNERSHIP_KEY);
-        if (rawOwnership !== undefined && !isClaudeOptimizeOwnership(rawOwnership)) {
-            console.error('otak-usage: invalid Claude optimize ownership state; refusing to modify settings.json');
-            if (showStatus) {
-                void vscode.window.showErrorMessage('otak-usage: Claude Code context optimization state is invalid. settings.json was not modified.');
-            }
-            return false;
-        }
-        let ownership = rawOwnership as AnyClaudeOptimizeOwnership | undefined;
-        if (!desired && !ownership) {
-            return true;
-        }
-
         const configPath = path.join(this.claudeConfigDir(), 'settings.json');
         try {
+            const key = await this.optimizationStateKey(CLAUDE_OPTIMIZE_OWNERSHIP_KEY, configPath, 'claudeConfigDir');
+            const rawOwnership = this.context.globalState.get<unknown>(key);
+            if (rawOwnership !== undefined && !isClaudeOptimizeOwnership(rawOwnership)) {
+                console.error('otak-usage: invalid Claude optimize ownership state; refusing to modify settings.json');
+                if (showStatus) {
+                    void vscode.window.showErrorMessage('otak-usage: Claude Code context optimization state is invalid. settings.json was not modified.');
+                }
+                return false;
+            }
+            let ownership = rawOwnership;
+            if (!desired && !ownership) {
+                return true;
+            }
             if (desired) {
                 const current = await readOptionalTextFile(configPath);
                 // Older ownership is brought up to the current format first. v2
@@ -988,7 +1038,7 @@ class UsageController implements vscode.Disposable {
                 // Persist ownership before touching settings.json. If the host
                 // stops after the file write, the original values remain known.
                 ownership = owned;
-                await this.context.globalState.update(CLAUDE_OPTIMIZE_OWNERSHIP_KEY, ownership);
+                await this.context.globalState.update(key, ownership);
                 const values = this.currentClaudeOptimizeValues(config);
                 if (!(await this.allowManagedFileCommit(requireFence))) {
                     return false;
@@ -1000,13 +1050,13 @@ class UsageController implements vscode.Disposable {
                     applyClaudeOptimizeJson(current ?? '', values),
                 );
                 ownership = { ...owned, phase: 'applied' };
-                await this.context.globalState.update(CLAUDE_OPTIMIZE_OWNERSHIP_KEY, ownership);
+                await this.context.globalState.update(key, ownership);
                 if (changed && showStatus) {
                     vscode.window.setStatusBarMessage('otak-usage: applied Claude Code context optimization to settings.json', 4000);
                 }
             } else {
                 ownership = { ...ownership!, phase: 'removing' };
-                await this.context.globalState.update(CLAUDE_OPTIMIZE_OWNERSHIP_KEY, ownership);
+                await this.context.globalState.update(key, ownership);
                 const current = await readOptionalTextFile(configPath);
                 if (current !== undefined) {
                     const restored = ownership.backup.version === 1
@@ -1030,7 +1080,7 @@ class UsageController implements vscode.Disposable {
                         await writeTransformedTextFile(configPath, this.instanceId, current, restored);
                     }
                 }
-                await this.context.globalState.update(CLAUDE_OPTIMIZE_OWNERSHIP_KEY, undefined);
+                await this.context.globalState.update(key, undefined);
                 if (showStatus) {
                     vscode.window.setStatusBarMessage('otak-usage: removed Claude Code context optimization and restored previous settings', 4000);
                 }
@@ -1291,13 +1341,14 @@ class UsageController implements vscode.Disposable {
         }
         const config = this.config();
         const desired = config.get<boolean>('optimizeCodexContext', true);
-        const applied = this.context.globalState.get<boolean>(CODEX_OPTIMIZE_APPLIED_KEY, false);
         const configPath = path.join(this.codexHomeDir(), 'config.toml');
         try {
+            const key = await this.optimizationStateKey(CODEX_OPTIMIZE_APPLIED_KEY, configPath, 'codexHome');
+            const applied = this.context.globalState.get<boolean>(key, false);
             const current = await readOptionalTextFile(configPath);
             if (current === undefined && !desired) {
                 if (applied) {
-                    await this.context.globalState.update(CODEX_OPTIMIZE_APPLIED_KEY, false);
+                    await this.context.globalState.update(key, undefined);
                 }
                 return true;
             }
@@ -1312,7 +1363,7 @@ class UsageController implements vscode.Disposable {
             const changed = next !== current
                 && await writeTransformedTextFile(configPath, this.instanceId, current, next);
             if (desired || applied) {
-                await this.context.globalState.update(CODEX_OPTIMIZE_APPLIED_KEY, desired);
+                await this.context.globalState.update(key, desired || undefined);
             }
             if (changed && showStatus && (desired || applied)) {
                 vscode.window.setStatusBarMessage(this.i18n.t(desired ? 'message.codexOptimizeApplied' : 'message.codexOptimizeRemoved'), 4000);
@@ -1331,26 +1382,56 @@ class UsageController implements vscode.Disposable {
         return task;
     }
 
+    private configuredGroup(): string {
+        return groupKey(this.claudeConfigDir(), this.codexHomeDir());
+    }
+
+    /** Neither a follower nor a leader may reuse a different group's data. */
+    private resetGroup(): void {
+        this.setLeader(false);
+        this.cache = emptyCache();
+        this.cacheNeedsSave = false;
+        this.sharedDays = {};
+        this.initialScanDone = false;
+        this.lastViews = undefined;
+        this.lastSummaries = undefined;
+        this.lastTargets = { claudeAvailable: false, codexAvailable: false };
+        this.clearLimits();
+        this.lastRtkStats = undefined;
+        this.statusBarItem.text = '$(loading~spin) usage';
+        this.statusBarItem.tooltip = undefined;
+    }
+
     private async updateRole(nowMs: number): Promise<void> {
-        if (this.storageDir === '') {
-            this.setLeader(true); // no shared directory: this window is on its own
-            return;
-        }
+        if (this.disposed) { return; }
         // The lock covers one set of provider directories. A window pointed at
         // a different claudeConfigDir / codexHome must not follow a snapshot
         // built from logs it is not looking at, so it elects its own leader.
-        const key = groupKey(this.claudeConfigDir(), this.codexHomeDir());
+        const key = this.configuredGroup();
         if (key !== this.lockGroup) {
+            this.resetGroup();
             await this.lock?.release().catch(() => undefined);
+            if (this.disposed || key !== this.configuredGroup()) { return; }
             this.lockGroup = key;
-            this.snapshotPath = snapshotPathFor(this.storageDir, key);
-            this.lock = new LeaderLock(lockPathFor(this.storageDir, key), this.instanceId);
-            this.setLeader(false);
+            if (this.storageDir) {
+                this.snapshotPath = snapshotPathFor(this.storageDir, key);
+                this.lock = new LeaderLock(lockPathFor(this.storageDir, key), this.instanceId);
+            }
+        }
+        if (!this.storageDir) {
+            this.setLeader(true); // no shared directory: this window is on its own
+            return;
         }
         try {
             const lock = this.lock!;
-            this.setLeader(this.leader ? await lock.renew(nowMs) : await lock.acquire(nowMs));
+            const acquired = this.leader ? await lock.renew(nowMs) : await lock.acquire(nowMs);
+            if (this.disposed || key !== this.configuredGroup()) {
+                if (acquired) { await lock.release().catch(() => undefined); }
+                return;
+            }
+            this.setLeader(acquired);
         } catch (err) {
+            if (this.disposed || key !== this.configuredGroup()) { return; }
             // The lock file itself is unwritable — a read-only or full storage
             // directory. Coordinating is impossible, so fall back to what every
             // window did before: scan for itself.
@@ -1372,6 +1453,7 @@ class UsageController implements vscode.Disposable {
             // Restart from the persisted cache, whose offsets and day buckets
             // were written together and therefore still agree.
             this.cache = emptyCache();
+            this.cacheNeedsSave = false;
             this.loadCache();
             this.scanIndex.reset();
             this.lastPublished = '';
@@ -1395,16 +1477,21 @@ class UsageController implements vscode.Disposable {
     }
 
     private async performTick(): Promise<void> {
-        if (this.scanning) {
+        if (this.scanning || this.disposed) {
             return;
         }
         this.scanning = true;
         try {
+            // Settings events and manual refresh can arrive during activation.
+            // Empty storage is a fallback only after setup actually failed.
+            await this.coordinationReady;
+            if (this.disposed) { return; }
             const now = Date.now();
             await this.ensureRole(now);
+            if (this.disposed || (this.lockGroup && this.lockGroup !== this.configuredGroup())) { return; }
             if (this.leader) {
                 await this.startupFastModeReset;
-                await this.leaderTick(now);
+                if (this.leader) { await this.leaderTick(now); }
             } else {
                 await this.followerTick();
             }
@@ -1416,20 +1503,25 @@ class UsageController implements vscode.Disposable {
     }
 
     private async leaderTick(now: number): Promise<void> {
-        const targets = await this.resolveTargets();
-        this.lastTargets = targets;
         const cache = this.cache;
+        const targets = await this.resolveTargets();
+        if (!this.leader || cache !== this.cache) { return; }
+        this.lastTargets = targets;
         const changed = await scanAll(cache, targets, now, this.scanIndex);
         if (cache !== this.cache) { return; }
+        this.cacheNeedsSave ||= changed;
         this.initialScanDone = true;
         if (!(await this.confirmLeadership())) {
             return;
         }
-        if (changed && !(await this.saveCache())) {
-            return;
+        if (this.cacheNeedsSave) {
+            if (!(await this.saveCache()) || cache !== this.cache) { return; }
+            this.cacheNeedsSave = false;
         }
         await this.renderAndCheckAlert();
+        if (!this.leader || cache !== this.cache) { return; }
         await this.checkFastMode(now);
+        if (!this.leader || cache !== this.cache) { return; }
         void this.refreshRtkStats(dayKey(now));
         void this.refreshLimits(now);
         void this.exportTelemetry(now);
@@ -1442,6 +1534,7 @@ class UsageController implements vscode.Disposable {
      */
     private async followerTick(): Promise<void> {
         const lock = this.lock;
+        const cache = this.cache;
         const current = await lock?.readCurrent();
         if (!lock || !current || current.released) {
             return;
@@ -1449,7 +1542,7 @@ class UsageController implements vscode.Disposable {
         const fence = { epoch: current.epoch, leaseToken: current.leaseToken, holder: current.holder };
         const snapshot = await readFencedSnapshot(this.snapshotPath, fence);
         const after = await lock.readCurrent();
-        if (!snapshot || !after || after.released ||
+        if (this.disposed || this.leader || this.lock !== lock || cache !== this.cache || !snapshot || !after || after.released ||
             after.epoch !== fence.epoch || after.leaseToken !== fence.leaseToken || after.holder !== fence.holder) {
             return; // leader has not published yet; keep the current display
         }
@@ -1468,8 +1561,25 @@ class UsageController implements vscode.Disposable {
         this.render();
     }
 
-    /** Publish what the other windows need, skipping writes that change nothing. */
+    /** Multiple async results can render together. Only one writer owns the
+     * lease's temp file, with at most one newer display waiting to publish. */
     private async publishSnapshot(): Promise<void> {
+        if (this.publishing) {
+            this.publishPending = true;
+            return;
+        }
+        this.publishing = true;
+        try {
+            do {
+                this.publishPending = false;
+                await this.writeSnapshot();
+            } while (this.publishPending && !this.disposed);
+        } finally {
+            this.publishing = false;
+        }
+    }
+
+    private async writeSnapshot(): Promise<void> {
         const lock = this.lock;
         const fence = lock?.fence;
         if (!this.leader || !lock || !fence || !this.initialScanDone || this.snapshotPath === '') {
@@ -1502,6 +1612,7 @@ class UsageController implements vscode.Disposable {
                 fence,
                 () => lock.isCurrent(),
             );
+            if (lock !== this.lock || lock.fence?.leaseToken !== fence.leaseToken) { return; }
             if (committed) {
                 this.lastPublished = payload;
             } else {
@@ -1528,7 +1639,12 @@ class UsageController implements vscode.Disposable {
             }
             this.rtkFetching = true;
             fetching = true;
-            this.lastRtkStats = await fetchRtkStats(config.get<string>('rtkPath'), today);
+            const cache = this.cache;
+            const rtkPath = config.get<string>('rtkPath');
+            const stats = await fetchRtkStats(rtkPath, today);
+            if (!this.leader || cache !== this.cache || !this.config().get('showRtk', true)
+                || this.config().get<string>('rtkPath') !== rtkPath) { return; }
+            this.lastRtkStats = stats;
             this.render();
         } catch (err) {
             console.error('otak-usage: rtk stats failed', err);
@@ -1539,12 +1655,13 @@ class UsageController implements vscode.Disposable {
         }
     }
 
-    /**
-     * Claude and Codex usage endpoints rate-limit eagerly (observed 429s at
-     * once-a-minute polling alongside the CLIs' own /usage calls) — poll at
-     * most every 5 minutes; the last snapshot is kept on failure.
-     */
-    private static readonly USAGE_LIMITS_MIN_INTERVAL_MS = 300_000;
+    private clearLimits(): void {
+        this.lastClaudeLimits = undefined;
+        this.lastCodexLimits = undefined;
+        this.claudeCredentialStatus = undefined;
+        this.lastClaudeLimitsFetchMs = 0;
+        this.lastCodexBankedFetchMs = 0;
+    }
 
     private async refreshLimits(nowMs: number): Promise<void> {
         if (this.limitsFetching) {
@@ -1553,34 +1670,42 @@ class UsageController implements vscode.Disposable {
         this.limitsFetching = true;
         try {
             if (!this.config().get<boolean>('showRateLimits', true)) {
-                if (this.lastClaudeLimits || this.lastCodexLimits) {
-                    this.lastClaudeLimits = undefined;
-                    this.lastCodexLimits = undefined;
+                if (this.lastClaudeLimits || this.lastCodexLimits || this.claudeCredentialStatus) {
+                    this.clearLimits();
                     this.render();
                 }
+                await this.maybeDefaultToLimitsMode();
                 return;
             }
+            const cache = this.cache;
+            let credentialStatus: CredentialStatus | undefined;
             const { claudeDir, codexHome } = this.lastTargets;
             const fetchClaude = claudeDir !== undefined
-                && nowMs - this.lastClaudeLimitsFetchMs >= UsageController.USAGE_LIMITS_MIN_INTERVAL_MS;
+                && nowMs - this.lastClaudeLimitsFetchMs >= USAGE_POLL_INTERVAL_MS;
             if (fetchClaude) {
                 this.lastClaudeLimitsFetchMs = nowMs;
             }
             const fetchCodexBanked = codexHome !== undefined
-                && nowMs - this.lastCodexBankedFetchMs >= UsageController.USAGE_LIMITS_MIN_INTERVAL_MS;
+                && nowMs - this.lastCodexBankedFetchMs >= USAGE_POLL_INTERVAL_MS;
             if (fetchCodexBanked) {
                 this.lastCodexBankedFetchMs = nowMs;
             }
+            const candidates = codexHome ? recentCodexFiles(cache.files, codexHome, nowMs) : [];
+            // With no active sessions, only repeat the fallback directory
+            // walk on the slower poll. Newly scanned files bypass this gate.
+            const readLogs = codexHome && (candidates.length > 0 || fetchCodexBanked);
             const [claude, codex, bankedResets] = await Promise.all([
                 fetchClaude ? fetchClaudeLimits(claudeDir!, nowMs, fetch, 10_000, this.storageDir, {
                     customDirectory: !!firstNonEmpty(this.config().get<string>('claudeConfigDir'), process.env.CLAUDE_CONFIG_DIR),
-                    onCredentialStatus: status => { this.claudeCredentialStatus = status; },
+                    onCredentialStatus: status => { credentialStatus = status; },
                 }) : Promise.resolve(undefined),
-                codexHome
-                    ? readCodexLimits(codexHome, nowMs, recentCodexFiles(this.cache.files, codexHome, nowMs))
+                readLogs
+                    ? readCodexLimits(codexHome!, nowMs, candidates)
                     : Promise.resolve(undefined),
                 fetchCodexBanked ? fetchCodexBankedResets(codexHome!, fetch, 10_000, this.storageDir, nowMs) : Promise.resolve(undefined),
             ]);
+            if (!this.leader || cache !== this.cache || !this.config().get('showRateLimits', true)) { return; }
+            if (credentialStatus) { this.claudeCredentialStatus = credentialStatus; }
             // A failed fetch keeps the previous snapshot; effectiveLimits()
             // neutralizes windows whose reset time has since passed.
             if (claude) {
@@ -1823,7 +1948,7 @@ class UsageController implements vscode.Disposable {
         }
         const windows: LimitAlertWindow[] = [];
         const add = (provider: string, prefix: string, view: ProviderView): void => {
-            if (!view.show || !view.limits) {
+            if (!view.show || !view.available || !view.limits) {
                 return;
             }
             for (const [key, fallback, window] of [
@@ -2046,21 +2171,24 @@ class UsageController implements vscode.Disposable {
     private async performRefresh(): Promise<void> {
         claudeCredentialReader.retry();
         this.lastClaudeLimitsFetchMs = 0;
+        this.lastCodexBankedFetchMs = 0;
         // An explicit refresh should rescan here and now, in the window the
         // user asked in — so take the lock rather than wait for a snapshot the
         // current leader will publish on its own schedule.
-        if (this.lock) {
+        if (this.lock && this.lockGroup === this.configuredGroup()) {
             try {
                 await this.ensureRoleSteal();
             } catch (err) {
                 console.error('otak-usage: could not take over scanning for a manual refresh', err);
             }
         }
+        // Rebuild in memory. A successful scan persists the replacement and
+        // retires older leases of this group only. A failed claim or scan
+        // must not erase another window's last good checkpoint.
         this.cache = emptyCache();
         this.scanIndex.reset();
         this.initialScanDone = false;
         this.lastPublished = '';
-        await this.clearPersistedCaches();
         this.statusBarItem.text = '$(loading~spin) usage';
         await this.performTick();
     }
@@ -2068,8 +2196,13 @@ class UsageController implements vscode.Disposable {
     private ensureRoleSteal(): Promise<void> {
         const task = this.roleQueue.then(async () => {
             const lock = this.lock;
-            if (lock) {
-                this.setLeader(await lock.steal(Date.now()));
+            if (lock && !this.disposed && this.lockGroup === this.configuredGroup()) {
+                const acquired = await lock.steal(Date.now());
+                if (this.disposed || this.lockGroup !== this.configuredGroup()) {
+                    if (acquired) { await lock.release().catch(() => undefined); }
+                    return;
+                }
+                this.setLeader(acquired);
             }
         });
         this.roleQueue = task.then(() => undefined, () => undefined);
@@ -2085,19 +2218,16 @@ class UsageController implements vscode.Disposable {
                 const cached = readFencedCacheRecord(raw, this.lockGroup, candidate);
                 if (cached) {
                     this.cache = cached;
+                    // Even an idle handover needs a checkpoint under this
+                    // lease. The following leader cannot read its grandparent.
+                    this.cacheNeedsSave = candidate.leaseToken !== fence.leaseToken;
                     return;
                 }
             }
-            // One-time migration from the pre-fencing cache. It is accepted
-            // only when no current/predecessor artifact exists, then removed
-            // immediately after the first fenced save.
-            const legacy = this.context.globalState.get<unknown>(CACHE_KEY);
-            if (isValidCache(legacy)) {
-                this.cache = legacy;
-            }
             return;
         }
-        const raw = this.context.globalState.get<unknown>(CACHE_KEY);
+        // An unscoped legacy cache cannot establish which logs it represents.
+        const raw = this.context.globalState.get<unknown>(`${CACHE_KEY}.${this.lockGroup}`);
         if (isValidCache(raw)) {
             this.cache = raw;
         }
@@ -2117,7 +2247,10 @@ class UsageController implements vscode.Disposable {
         if (!this.lock) {
             return this.leader;
         }
-        if (this.leader && await this.lock.isCurrent()) {
+        const lock = this.lock;
+        const current = this.leader && await lock.isCurrent();
+        if (lock !== this.lock) { return false; }
+        if (this.leader && current) {
             return true;
         }
         this.setLeader(false);
@@ -2127,36 +2260,31 @@ class UsageController implements vscode.Disposable {
     private async saveCache(): Promise<boolean> {
         const lock = this.lock;
         const fence = lock?.fence;
-        if (!lock || !fence || this.lockGroup === '') {
-            await this.context.globalState.update(CACHE_KEY, this.cache);
+        const group = this.lockGroup;
+        const cache = this.cache;
+        if (!lock) {
+            await this.context.globalState.update(`${CACHE_KEY}.${group}`, cache);
             return true;
         }
-        if (!(await lock.isCurrent())) {
-            this.setLeader(false);
+        if (!fence || !group || !(await this.confirmLeadership()) || cache !== this.cache) {
             return false;
         }
-        const key = fencedCacheKey(this.lockGroup, fence);
-        await this.context.globalState.update(key, makeFencedCacheRecord(this.lockGroup, fence, this.cache));
-        if (!(await lock.isCurrent())) {
+        const key = fencedCacheKey(group, fence);
+        await this.context.globalState.update(key, makeFencedCacheRecord(group, fence, cache));
+        if (!(await lock.isCurrent()) || cache !== this.cache || lock.fence?.leaseToken !== fence.leaseToken) {
             // This key is unique to the stale lease, so cleanup cannot delete a
             // successor's cache. A crash here is still safe: future readers use
             // only their exact current/predecessor fencing identity.
             await this.context.globalState.update(key, undefined);
-            this.setLeader(false);
+            if (lock === this.lock && lock.fence?.leaseToken === fence.leaseToken) { this.setLeader(false); }
             return false;
         }
-        const groupPrefix = fencedCacheGroupPrefix(this.lockGroup);
+        const groupPrefix = fencedCacheGroupPrefix(group);
         const oldKeys = this.context.globalState.keys().filter(candidate =>
             candidate.startsWith(groupPrefix) && candidate !== key && cacheEpoch(candidate) < fence.epoch,
         );
         await Promise.all(oldKeys.map(candidate => this.context.globalState.update(candidate, undefined)));
-        await this.context.globalState.update(CACHE_KEY, undefined);
         return true;
-    }
-
-    private async clearPersistedCaches(): Promise<void> {
-        const keys = this.context.globalState.keys().filter(key => key === CACHE_KEY || key.startsWith(`${FENCED_CACHE_PREFIX}.`));
-        await Promise.all(keys.map(key => this.context.globalState.update(key, undefined)));
     }
 }
 

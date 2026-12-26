@@ -269,6 +269,14 @@ suite('pricing', () => {
         assert.strictEqual(resolvePricing('claude-opus-5-20260724-fast')?.input, 10);
     });
 
+    test('inherited object names behave like any other model, including dated overrides', () => {
+        for (const model of ['constructor', 'toString', '__proto__']) {
+            assert.strictEqual(resolvePricing(model, {}, '2026-12-01'), undefined);
+            const overrides = { [model]: { input: 1, output: 2 } };
+            assert.strictEqual(resolvePricing(model, overrides, '2026-12-01')?.output, 2);
+        }
+    });
+
     test('unknown model returns undefined', () => {
         assert.strictEqual(resolvePricing('llama-99'), undefined);
         assert.strictEqual(calcCost('llama-99', emptyUsage()), undefined);
@@ -1899,6 +1907,24 @@ suite('formatter', () => {
         assert.ok(md.includes('| claude-two: $2.00 / $4.00 | │ | &nbsp; |'));
         assert.ok(md.includes('| **Total: $3.00 / $6.00** | │ | **Total: $4.00 / $8.00** |'));
         assert.ok(!md.includes('<br>'));
+    });
+
+    test('model, plan and window names stay inside their tooltip cells without altering copied IDs', () => {
+        const model = 'custom|model\n[variant]<test>';
+        const view = {
+            summary: {
+                provider: 'claude' as const, todayCost: 0, monthCost: 0, hasUnknownModel: true,
+                models: [{ model, todayUsage: emptyUsage(), monthUsage: emptyUsage(), todayCost: undefined, monthCost: undefined }],
+            },
+            show: true, available: true,
+            limits: { asOfMs: 0, planType: 'plan|name', scoped: [{ usedPercent: 10, label: 'a*b' }] },
+        };
+        const hidden = { ...view, show: false };
+        const md = tooltipMarkdown(view, hidden, noRtk, 'month', new Date());
+        assert.ok(md.includes('custom&#124;model &#91;variant&#93;&#60;test&#62;'));
+        assert.ok(md.includes('plan&#124;name'));
+        assert.ok(md.includes('a&#42;b'));
+        assert.ok(clipboardText(view, hidden, noRtk, new Date()).includes(model));
     });
 
     test('tooltip contains the copy command link', () => {

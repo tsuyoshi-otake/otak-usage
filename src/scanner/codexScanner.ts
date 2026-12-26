@@ -1,7 +1,7 @@
 import * as path from 'path';
 import { hashKey } from '../cache';
 import { isLongContextRequest } from '../pricing';
-import { TokenUsage, UsageEvent } from '../types';
+import { isTokenCount, TokenUsage, UsageEvent } from '../types';
 import { resolveCodexModel } from './codexAutoReview';
 import { ScanIndex, ScannedFile } from './scanIndex';
 
@@ -108,14 +108,14 @@ export function parseCodexLine(line: string, state: CodexParseState): (UsageEven
         return undefined;
     }
     if (rec?.type === 'turn_context' && typeof payload?.model === 'string') {
-        state.lastModel = payload.model;
+        state.lastModel = /^\S/.test(payload.model) ? payload.model : undefined;
         return undefined;
     }
     if (rec?.type !== 'event_msg' || payload?.type !== 'token_count') {
         return undefined;
     }
     const last = payload.info?.last_token_usage;
-    if (!last) {
+    if (!last || typeof last !== 'object' || Array.isArray(last) || typeof rec.timestamp !== 'string') {
         return undefined;
     }
     // Forked/resumed rollout files can replay historical token_count records
@@ -133,16 +133,21 @@ export function parseCodexLine(line: string, state: CodexParseState): (UsageEven
     // slug so the resolution stays a rendering of it rather than state.
     const model = resolveCodexModel(state.lastModel);
     const rawInput = last.input_tokens ?? 0;
+    const rawCached = last.cached_input_tokens ?? 0;
+    const output = last.output_tokens ?? 0;
+    if (!isTokenCount(rawInput) || !isTokenCount(rawCached) || !isTokenCount(output)) {
+        return undefined;
+    }
     // Cap defensively: a malformed record must not bill more cached tokens
     // than were actually sent.
-    const cachedInput = Math.min(last.cached_input_tokens ?? 0, rawInput);
+    const cachedInput = Math.min(rawCached, rawInput);
     const usage: TokenUsage = {
         input: rawInput - cachedInput,
         cachedInput,
         cacheRead: 0,
         cacheWrite5m: 0,
         cacheWrite1h: 0,
-        output: last.output_tokens ?? 0,
+        output,
     };
     if (isLongContextRequest(model, rawInput)) {
         usage.longContextInput = usage.input;
@@ -150,9 +155,10 @@ export function parseCodexLine(line: string, state: CodexParseState): (UsageEven
         usage.longContextOutput = usage.output;
     }
     const total = payload.info.total_token_usage;
-    const cumulative = total?.total_tokens ?? (total?.input_tokens + total?.output_tokens);
+    const cumulative = total?.total_tokens ?? (isTokenCount(total?.input_tokens) && isTokenCount(total?.output_tokens)
+        ? total.input_tokens + total.output_tokens : undefined);
     const event: UsageEvent = { provider: 'codex', model, timestamp, usage };
     // Older or incomplete rollouts may have no usable cumulative counter.
     // Keep timestamp-based deduplication for those records.
-    return Number.isSafeInteger(cumulative) && cumulative > 0 ? { ...event, cumulative } : event;
+    return isTokenCount(cumulative) && cumulative > 0 ? { ...event, cumulative } : event;
 }

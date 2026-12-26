@@ -12,6 +12,12 @@ export function groupKey(claudeDir: string, codexHome: string): string {
     return hashKey(`${normalizePath(claudeDir)}\0${normalizePath(codexHome)}`).toString(36);
 }
 
+/** Rollback ownership follows the individual file, even if the other
+ * provider's directory (and therefore the scan group) changes. */
+export function managedFileKey(prefix: string, file: string): string {
+    return `${prefix}.${hashKey(normalizePath(file)).toString(36)}`;
+}
+
 /**
  * Windows paths are case-insensitive and both `~/.claude` spellings reach the
  * same directory, so normalize before hashing — otherwise two windows holding

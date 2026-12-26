@@ -26,7 +26,12 @@ suite('provider polling #63', () => {
             assert.strictEqual(calls, 1);
             await new UsagePolling(() => 0).poll(dir, 'synthetic-credential', now + 3600000, request);
             assert.strictEqual(calls, 2);
-            for (const name of fs.readdirSync(dir)) {
+            // Repeated handovers keep only the current lease's two sidecars.
+            const files = fs.readdirSync(dir);
+            for (const suffix of ['.heartbeat', '.released', '.json', '.lock']) {
+                assert.strictEqual(files.filter(name => name.endsWith(suffix)).length, 1, suffix);
+            }
+            for (const name of files) {
                 assert.ok(!name.includes('synthetic-credential'));
                 if (name.endsWith('.json')) { assert.ok(!fs.readFileSync(path.join(dir, name), 'utf8').includes('synthetic-credential')); }
             }

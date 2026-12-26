@@ -26,7 +26,7 @@ otak-usage reads local Claude Code and OpenAI Codex CLI session logs, converts t
 ---
 
 > [!IMPORTANT]
-> **Context optimization is enabled by default for both Claude Code and Codex CLI, with an 85% compaction target: Claude uses a 400k window and compacts at 340k; Codex uses 320k and compacts at 272k.** This leaves 60k and 48k of configured headroom respectively for a summary or context transition. Codex uses its normal compaction behavior. A compact 180k Codex preset remains available. Use **Optimize** in the status-bar tooltip to choose a provider, select a preset, enter custom values, or turn that provider off. Turning optimization off restores the values that existed before otak-usage took ownership.
+> **Context optimization is enabled by default for both Claude Code and Codex CLI, with an 85% compaction target: Claude uses a 400k window and compacts at 340k; Codex uses 320k and compacts at 272k.** This leaves 60k and 48k of configured headroom respectively for a summary or context transition. Codex uses its normal compaction behavior. A compact 180k Codex preset remains available. Use **Optimize** in the status-bar tooltip to choose a provider, select a preset, enter custom values, or turn that provider off. **Turn Off** restores Claude's previous values. For Codex, it removes the two managed numeric keys without restoring earlier values.
 
 AI coding tools leave useful token-count metadata in local session logs, but comparing day-to-day usage across providers usually means opening separate files or tools. **otak-usage turns those logs into one status-bar readout**: today or month-to-date, combined or per provider/model, with configurable alerts and optional metric export when you want dashboards.
 
@@ -103,6 +103,8 @@ If a provider directory is missing, that provider is skipped without blocking th
 
 ### Incremental scanning
 
+The scanner skips records with invalid token counts (negative, fractional, non-numeric, or outside the safe integer range). Valid records before and after a malformed line still count. A cached total with invalid counters is rebuilt from the logs.
+
 Each scan normally reads only the bytes added since the last complete line.
 If a transcript shrinks past that offset or its file identity changes, the
 scanner replaces its previous contribution with the current contents. An
@@ -152,7 +154,8 @@ it always did.
 - The leader renews a 30-second lease every 10 seconds. Close it and the lease
   is handed over at once; kill it and another window picks the work up within
   the lease. **Refresh Usage** always takes over on the spot, so the window you
-  are working in is the one that rescans.
+  are working in is the one that rescans. Refreshing one group preserves the
+  checkpoints for other log directories.
 
 ## Codespaces, Dev Containers and Other Remotes
 
@@ -279,7 +282,7 @@ account-wide and stay accurate either way.
 
 These hooks are deliberately **off by default**. Use either Settings or the two links at the bottom of the otak-usage tooltip:
 
-- **Repository name** writes only managed hook entries to Claude Code `settings.json` and Codex `hooks.json`. On Stop, the runner resolves the Git origin name (falling back to the repository directory) and prefixes the existing conversation title as `[repository] ...`.
+- **Repository name** adds managed hook entries to Claude Code `settings.json` and Codex `hooks.json`. On Stop, the runner resolves the Git origin name (falling back to the repository directory) and prefixes the conversation title as `[repository] ...`. If the conversation has no title, the hook can use the Codex thread preview or the last assistant message. This can make conversation text visible in the history list.
 - **Hook sounds** adds `UserPromptSubmit` and `Stop` entries. The runner uses a configured sound path (`OTAK_USAGE_PROMPT_SOUND` / `OTAK_USAGE_STOP_SOUND`), then the conventional Claude sound files, then a generated short WAV. It uses PowerShell on Windows, `afplay` on macOS, and `paplay`/`aplay`/`canberra-gtk-play` on Linux; a missing audio device never blocks a turn.
 - The runner is copied to `~/.otak-usage/hooks/otak-usage-hook.js` on the side where the extension host runs. That means a remote VS Code window installs and invokes it inside the Codespace, Dev Container, WSL, or SSH host alongside the CLI.
 - Turning either option off removes only otak-usage entries marked with its managed command marker; your own hooks and unrelated settings stay in place.
@@ -368,6 +371,8 @@ project overrides can still use another model.
 
 ## Context Optimization — Default On
 
+The extension tracks which settings it manages separately for each configuration file. Switching directories keeps Claude backups and Codex ownership flags separate. Older versions stored a single backup or flag without its file path. On upgrade, the extension associates that record with the first user-level configuration it encounters. A workspace directory override cannot claim that record.
+
 Both providers are optimized immediately after installation unless you turn them off:
 
 | Provider | Default | Config written |
@@ -418,7 +423,7 @@ Banked resets · 2
 - **Claude Code**: local logs carry no rate-limit data, so the extension calls the Anthropic usage endpoint — the same source as the CLI's `/usage` command — authenticated with the OAuth token Claude Code stores in `.credentials.json` or the macOS Keychain. The token is read-only: it is never refreshed, written, or sent anywhere except `api.anthropic.com`. Missing, expired, malformed, or inaccessible credentials are explained in the tooltip. On macOS, the extension reads the current Keychain item first, including the hashed service name for a custom Claude configuration directory; it falls back to the credentials file only when the item is missing. A native lookup is limited to three seconds. After access is denied or the store is unavailable, automatic retries stop until you click Refresh or reload the window. Model-scoped weekly windows such as Fable are shown when the payload includes them.
 - Click the **Limits** heading (or the Codex banked-reset row) in the tooltip to open the official usage page in the browser.
 
-Set `otakUsage.statusBarMode` to surface limits in the status-bar item itself. Each provider is shown with its brand logo (Claude / OpenAI, shipped as an icon font) followed by its **5-hour window** percentage, so both providers read on the same scale; a snapshot without 5-hour data falls back to its weekly window.
+Set `otakUsage.statusBarMode` to show limits in the status bar. Each provider's logo is followed by its **weekly** usage percentage, falling back to the 5-hour window when weekly data is unavailable.
 
 **Subscription users get `limits` by default**: on first run, when a rate-limit snapshot proves a subscription plan (Claude Pro/Max via the OAuth credentials, or a Codex `plan_type`), the status bar switches to the limits view once. This never overrides you — if `statusBarMode` is already set in any settings scope, or `showRateLimits` is off, the detection marks itself done and every later change is yours.
 
@@ -458,13 +463,13 @@ Token counts and cost are month-to-date and reset at the start of each month. RT
 
 See the [Privacy Notice](PRIVACY.md) for a concise description of the data the extension accesses, stores, and sends.
 
-otak-usage is local by default:
+Usage totals are calculated locally. The default settings also enable configuration changes and subscription usage requests.
 
 - **Local log reading**: it reads token-count metadata from local Claude Code and Codex CLI logs.
-- **Local config optimization**: by default it updates only Claude Code's documented auto-compaction percentage and Codex's documented context/auto-compaction keys. Both can be turned off from **Optimize**; Claude's previous percentage is restored.
-- **No prompt collection**: it does not collect, store, or export prompt content.
+- **Automatic configuration changes** include [context optimization](#context-optimization--default-on), the [startup fast-mode reset](#fast-mode-detection), and a [one-time Codex model and reasoning effort migration](#settings) that includes explicit profile overrides. The migration and legacy Codex feature cleanup also run with optimization off. On activation, otak-usage adds `max` to the Codex VS Code extension's saved reasoning options.
+- **Conversation content** stays out of usage totals, caches, and telemetry. The [optional title hook](#optional-conversation-hooks) can save conversation text in a title. Both hook options are off by default.
 - **Read-only credential use, provider-only**: for rate-limit display it reads the OAuth tokens Claude Code and Codex CLI already store locally and sends each only to that provider's usage endpoint (`api.anthropic.com` / `chatgpt.com`) — never modified, refreshed, or redeemed. Disable `otakUsage.showRateLimits` to prevent this entirely; no other feature touches credential files.
-- **No other network use**: apart from those usage requests (on by default, one call per provider per refresh interval), network access happens only when you explicitly enable OpenTelemetry export.
+- **Request frequency** depends on the provider. Usage API polling is limited to once every five minutes per credential or account, with longer delays after failures or when a provider specifies a retry time. OpenTelemetry export is opt-in.
 - **User-controlled endpoints**: telemetry goes only to the OTLP/HTTP endpoint and headers you configure.
 - **Local RTK integration**: optional RTK support runs the local `rtk gain` command and reads only aggregate savings numbers.
 - **Open source, MIT-licensed**: the full implementation is auditable on [GitHub](https://github.com/tsuyoshi-otake/otak-usage).

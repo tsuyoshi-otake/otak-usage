@@ -6,6 +6,28 @@ import { writeTextFileIfChanged } from '../coordination/atomicFile';
 import { allowInPlaceCommit } from '../coordination/inPlaceCommit';
 
 suite('managed provider file commits', () => {
+    test('a partial write error leaves the original intact and removes the temporary file', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'otak-usage-write-error-'));
+        const file = path.join(dir, 'settings.json');
+        const temporary = `${file}.writer.tmp`;
+        const native = require('fs/promises') as typeof import('fs/promises');
+        const write = native.writeFile;
+        try {
+            fs.writeFileSync(file, 'before');
+            native.writeFile = async (target, data, options) => {
+                if (target !== temporary) { return write(target, data, options); }
+                await write(target, 'part');
+                throw new Error('injected partial write');
+            };
+            await assert.rejects(writeTextFileIfChanged(file, 'writer', 'before', 'after'), /partial write/);
+            assert.strictEqual(fs.readFileSync(file, 'utf8'), 'before');
+            assert.strictEqual(fs.existsSync(temporary), false);
+        } finally {
+            native.writeFile = write;
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
     test('replaces through a sibling temp file that does not remain after rename', async () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'otak-usage-atomic-'));
         const file = path.join(dir, 'settings.json');

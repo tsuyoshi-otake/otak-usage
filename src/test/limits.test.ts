@@ -54,6 +54,14 @@ suite('limits: codex rollout parsing', () => {
         },
     });
 
+    test('invalid timestamps and overflowing percentages do not poison valid windows', () => {
+        assert.strictEqual(parseCodexRateLimitLine(JSON.stringify({ ...JSON.parse(line), timestamp: { toString: 1 } })), undefined);
+        const limits = parseCodexRateLimitLine(line.replace('"used_percent":11', '"used_percent":1e400'));
+        assert.strictEqual(limits?.primary, undefined);
+        assert.strictEqual(limits?.secondary?.usedPercent, 2);
+        assert.strictEqual(parseClaudeUsageResponse({ five_hour: { utilization: Infinity } }, NOW_MS), undefined);
+    });
+
     test('extracts both windows, plan type, and snapshot time', () => {
         const limits = parseCodexRateLimitLine(line);
         assert.ok(limits);

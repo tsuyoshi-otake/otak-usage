@@ -1,6 +1,6 @@
 import * as path from 'path';
 import { FAST_SUFFIX, isLongContextRequest } from '../pricing';
-import { TokenUsage, UsageEvent } from '../types';
+import { isTokenCount, TokenUsage, UsageEvent } from '../types';
 import { ScanIndex } from './scanIndex';
 
 export type { ScannedFile } from './scanIndex';
@@ -70,7 +70,8 @@ export function parseClaudeLine(line: string): ClaudeParseResult | undefined {
     }
     const msg = rec.message;
     const usage = msg?.usage;
-    if (typeof msg?.model !== 'string' || !usage || msg.model === '<synthetic>') {
+    if (typeof msg?.model !== 'string' || !/^\S/.test(msg.model) || msg.model === '<synthetic>' || typeof rec.timestamp !== 'string'
+        || !usage || typeof usage !== 'object' || Array.isArray(usage)) {
         return undefined;
     }
     const timestamp = Date.parse(rec.timestamp);
@@ -95,6 +96,10 @@ export function parseClaudeLine(line: string): ClaudeParseResult | undefined {
         cacheWrite1h,
         output: usage.output_tokens ?? 0,
     };
+    if (!isTokenCount(tokenUsage.input) || !isTokenCount(tokenUsage.cacheRead)
+        || !isTokenCount(cacheWrite5m) || !isTokenCount(cacheWrite1h) || !isTokenCount(tokenUsage.output)) {
+        return undefined;
+    }
     // Fast mode is billed at premium rates — keep it as a separate
     // "<model>-fast" SKU for pricing and the per-model breakdown.
     const model = usage.speed === 'fast' ? msg.model + FAST_SUFFIX : msg.model;

@@ -61,7 +61,7 @@ export function isLockRecord(raw: unknown): raw is LockRecord {
         typeof r.holder === 'string' && r.holder !== '' &&
         typeof r.heartbeatMs === 'number' && Number.isFinite(r.heartbeatMs) &&
         Number.isSafeInteger(r.epoch) && r.epoch >= 1 &&
-        typeof r.leaseToken === 'string' && r.leaseToken.length >= 16;
+        typeof r.leaseToken === 'string' && /^[a-zA-Z0-9_-]{16,}$/.test(r.leaseToken);
 }
 
 /**
@@ -249,6 +249,15 @@ export class LeaderLock {
         this.currentFence = this.held ? fence : undefined;
         this.previousFence = this.held ? predecessor : undefined;
         if (this.held) {
+            // Each poll also takes a new lease. Its predecessor's sidecars
+            // are never consulted again once the shared pointer has moved.
+            // Never enumerate the directory or unlink a successor's files.
+            if (predecessor) {
+                await Promise.all([
+                    fsp.unlink(this.heartbeatPath(predecessor)).catch(() => undefined),
+                    fsp.unlink(this.releaseMarkerPath(predecessor)).catch(() => undefined),
+                ]);
+            }
             return true;
         }
         if (writeError !== undefined && !(current && !lockIsStale(current, nowMs))) {

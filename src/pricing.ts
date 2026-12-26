@@ -235,7 +235,7 @@ function lookup(
     effectiveDay?: string,
     revisions: Record<string, Array<{ from: string; pricing: Partial<ModelPricing> }>> = {},
 ): Partial<ModelPricing> | undefined {
-    if (table[model]) {
+    if (Object.hasOwn(table, model) && table[model]) {
         return applyRevisions(model, table[model], effectiveDay, revisions);
     }
     let best: Partial<ModelPricing> | undefined;
@@ -257,7 +257,7 @@ function applyRevisions(
     effectiveDay: string | undefined,
     revisions: Record<string, Array<{ from: string; pricing: Partial<ModelPricing> }>>,
 ): Partial<ModelPricing> {
-    if (!effectiveDay) {
+    if (!effectiveDay || !Object.hasOwn(revisions, key)) {
         return pricing;
     }
     let resolved = pricing;

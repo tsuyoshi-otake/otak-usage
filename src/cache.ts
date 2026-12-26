@@ -1,4 +1,4 @@
-import { DayBuckets, TokenUsage, UsageEvent } from './types';
+import { DayBuckets, isTokenCount, TokenUsage, UsageEvent } from './types';
 
 /**
  * v2: fast-mode Claude usage moved to "<model>-fast" buckets.
@@ -145,9 +145,41 @@ export function emptyCache(): ScanCacheData {
 }
 
 export function isValidCache(raw: unknown): raw is ScanCacheData {
-    const c = raw as ScanCacheData | undefined;
-    return !!c &&
-        c.version === CACHE_VERSION &&
-        typeof c.files === 'object' && c.files !== null &&
-        typeof c.days === 'object' && c.days !== null;
+    if (!isRecord(raw) || raw.version !== CACHE_VERSION || !isRecord(raw.files) || !isDayBuckets(raw.days)) {
+        return false;
+    }
+    // A rewritten file subtracts its stored contribution from the published
+    // totals. Validate those buckets too, without walking individual replay keys.
+    return Object.values(raw.files).every(file =>
+        isRecord(file) && (file.contrib === undefined || isDayBuckets(file.contrib)));
+}
+
+const BASE_COUNTERS: (keyof TokenUsage)[] = ['input', 'cachedInput', 'cacheRead', 'cacheWrite5m', 'cacheWrite1h', 'output'];
+
+/** Both persisted scan results and follower snapshots feed the same cost arithmetic. */
+export function isDayBuckets(raw: unknown): raw is DayBuckets {
+    if (!isRecord(raw)) {
+        return false;
+    }
+    for (const [day, buckets] of Object.entries(raw)) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !isRecord(buckets)) {
+            return false;
+        }
+        const date = new Date(day);
+        if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== day) {
+            return false;
+        }
+        for (const [key, usage] of Object.entries(buckets)) {
+            if (!/^(?:claude|codex)\/\S/.test(key) || !isRecord(usage)
+                || !BASE_COUNTERS.every(field => Object.hasOwn(usage, field))
+                || !Object.values(usage).every(isTokenCount)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

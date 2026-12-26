@@ -10,7 +10,7 @@ import { fencedCacheKey, makeFencedCacheRecord, readFencedCacheRecord } from '..
 import { groupKey, lockPathFor, snapshotPathFor } from '../coordination/group';
 import { LEASE_MS, LeaderLock, isLockRecord, lockIsStale } from '../coordination/leaderLock';
 import { SNAPSHOT_VERSION, SharedSnapshot, isSharedSnapshot, readFencedSnapshot, readSharedSnapshot, snapshotArtifactPath, writeFencedSnapshot, writeSharedSnapshot } from '../coordination/sharedSnapshot';
-import { emptyCache } from '../cache';
+import { emptyCache, isValidCache } from '../cache';
 import { emptyUsage } from '../types';
 
 /** Claims settle fast enough for tests without removing the read-back entirely. */
@@ -144,6 +144,13 @@ suite('coordination: leader lock', () => {
         await a.acquire(NOW);
         assert.strictEqual(await b.steal(NOW + 1), true);
         assert.strictEqual(await a.renew(NOW + 2), false);
+    });
+
+    test('a lease token must be safe to use as a single file name component', () => {
+        const record = { version: 2, holder: 'a', heartbeatMs: NOW, epoch: 1 };
+        for (const leaseToken of ['0123456789abcdef/path', '0123456789abcdef\\path', '0123456789abcdef:stream']) {
+            assert.strictEqual(isLockRecord({ ...record, leaseToken }), false);
+        }
     });
 
     // Five windows restored at once is the ordinary case, not the exotic one.
@@ -298,6 +305,31 @@ suite('coordination: shared snapshot', () => {
             isSharedSnapshot({ ...snapshot(), days: { '2026-07-25': { 'claude/x': { ...emptyUsage(), input: Number.NaN } } } }),
             false,
         );
+    });
+
+    test('cache and snapshot accept the same complete usage buckets and reject corrupt ones', () => {
+        const usage = { input: 5, cachedInput: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, output: 2 };
+        const day = '2026-07-25';
+        const buckets = (value: unknown, key = 'codex/unknown-model') => ({ [day]: { [key]: value } });
+        function check(days: unknown, valid: boolean): void {
+            assert.strictEqual(isValidCache({ ...emptyCache(), days }), valid);
+            assert.strictEqual(isSharedSnapshot({ ...snapshot(), days }), valid);
+        }
+        check(buckets(usage), true);
+        check(buckets({ ...usage, longContextInput: 5 }, 'claude/unknown-model'), true);
+        for (const invalid of [
+            [], { [day]: [] }, { '2026-02-30': {} }, { '2026-7-25': {} },
+            buckets(usage, 'other/model'), buckets(usage, 'claude/'), buckets(usage, 'codex'),
+            buckets([]), buckets({ input: 1 }), buckets({ ...usage, output: '2' }),
+            buckets({ ...usage, cacheRead: -1 }), buckets({ ...usage, cachedInput: 1.5 }),
+            buckets({ ...usage, longContextOutput: Number.MAX_SAFE_INTEGER + 1 }),
+            buckets({ ...usage, longContextCacheWrite1h: null }),
+        ]) {
+            check(invalid, false);
+        }
+        assert.strictEqual(isValidCache({ ...emptyCache(), files: [] }), false);
+        const file = { size: 10, offset: 10, mtimeMs: NOW, contrib: buckets({ input: 1 }) };
+        assert.strictEqual(isValidCache({ ...emptyCache(), files: { transcript: file } }), false);
     });
 
     test('an atomic write replaces the previous content whole', async () => {

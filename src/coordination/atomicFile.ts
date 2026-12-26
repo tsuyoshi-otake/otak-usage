@@ -43,8 +43,8 @@ export async function writeTextFileIfChanged(
 export async function writeFileAtomic(filePath: string, tag: string, data: string): Promise<void> {
     const tmp = `${filePath}.${tag}.tmp`;
     await fsp.mkdir(path.dirname(filePath), { recursive: true });
-    await fsp.writeFile(tmp, data, 'utf8');
     try {
+        await fsp.writeFile(tmp, data, 'utf8');
         await renameWithRetry(tmp, filePath);
     } catch (err) {
         await fsp.unlink(tmp).catch(() => undefined);

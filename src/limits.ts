@@ -192,10 +192,10 @@ function windowFromClaude(w: any, windowMinutes: number, label?: string): LimitW
 }
 
 function usedPercentFromClaude(w: any): number | undefined {
-    if (typeof w?.percent === 'number') {
+    if (Number.isFinite(w?.percent)) {
         return w.percent;
     }
-    if (typeof w?.utilization === 'number') {
+    if (Number.isFinite(w?.utilization)) {
         return w.utilization;
     }
     return undefined;
@@ -323,9 +323,11 @@ export async function readCodexLimits(codexHome: string, nowMs: number, known?: 
         files.sort((a, b) => b.mtimeMs - a.mtimeMs);
         files = files.slice(0, CODEX_MAX_FILES);
     }
+    // At most five independent 256 KiB tails. Preserve candidate order for
+    // tied timestamps regardless of the order in which reads complete.
+    const snapshots = await Promise.all(files.slice(0, CODEX_MAX_FILES).map(file => lastRateLimitsInFile(file.path, file.size)));
     let newest: ProviderLimits | undefined;
-    for (const file of files.slice(0, CODEX_MAX_FILES)) {
-        const found = await lastRateLimitsInFile(file.path, file.size);
+    for (const found of snapshots) {
         if (found && (!newest || found.asOfMs > newest.asOfMs)) {
             newest = found;
         }
@@ -372,7 +374,7 @@ export function parseCodexRateLimitLine(line: string): ProviderLimits | undefine
         return undefined;
     }
     const rl = rec?.payload?.rate_limits;
-    if (!rl) {
+    if (!rl || typeof rec.timestamp !== 'string') {
         return undefined;
     }
     const asOfMs = Date.parse(rec?.timestamp);
@@ -472,16 +474,18 @@ export function withCodexBankedResets(
     fetched: number | undefined,
     nowMs: number,
 ): ProviderLimits | undefined {
-    if (latest && previous && (previous.primary || previous.secondary || previous.scoped?.length) && previous.asOfMs > latest.asOfMs) {
-        latest = previous;
+    // A rollout can carry only a reset count. Select each measurement by
+    // its own clock so an old log cannot undo a more recent API result.
+    const hasWindows = (v?: ProviderLimits) => !!(v?.primary || v?.secondary || v?.scoped?.length);
+    const base = previous && hasWindows(previous) && (!latest || !hasWindows(latest) || previous.asOfMs > latest.asOfMs)
+        ? previous : latest ?? previous;
+    if (fetched !== undefined) {
+        return { ...(base ?? { asOfMs: nowMs }), bankedResets: fetched, bankedResetsAsOfMs: nowMs };
     }
-    const base = latest ?? previous;
-    const source = fetched !== undefined ? { bankedResets: fetched, bankedResetsAsOfMs: nowMs }
-        : latest?.bankedResets !== undefined ? { bankedResets: latest.bankedResets, bankedResetsAsOfMs: latest.bankedResetsAsOfMs ?? latest.asOfMs }
-            : previous?.bankedResets !== undefined ? { bankedResets: previous.bankedResets, bankedResetsAsOfMs: previous.bankedResetsAsOfMs ?? previous.asOfMs }
-                : undefined;
-    if (!source) { return base; }
-    return { ...(base ?? { asOfMs: nowMs }), ...source };
+    const countTime = (v?: ProviderLimits) => v?.bankedResets === undefined ? -Infinity : v.bankedResetsAsOfMs ?? v.asOfMs;
+    const source = countTime(previous) >= countTime(latest) ? previous : latest;
+    if (!base || source?.bankedResets === undefined) { return base; }
+    return { ...base, bankedResets: source.bankedResets, bankedResetsAsOfMs: countTime(source) };
 }
 
 /** Read available_count from a usage payload or a rollout rate_limits object. */
@@ -497,13 +501,13 @@ export function bankedResetsFromUnknown(body: unknown): number | undefined {
 }
 
 function windowFromCodex(w: any): LimitWindow | undefined {
-    if (typeof w?.used_percent !== 'number') {
+    if (!Number.isFinite(w?.used_percent)) {
         return undefined;
     }
     return {
         usedPercent: w.used_percent,
         // rollout logs store resets_at as epoch seconds
-        resetsAtMs: typeof w.resets_at === 'number' ? w.resets_at * 1000 : undefined,
-        windowMinutes: typeof w.window_minutes === 'number' ? w.window_minutes : undefined,
+        resetsAtMs: Number.isFinite(w.resets_at) && Number.isFinite(w.resets_at * 1000) ? w.resets_at * 1000 : undefined,
+        windowMinutes: Number.isFinite(w.window_minutes) ? w.window_minutes : undefined,
     };
 }

@@ -207,6 +207,56 @@ suite('context default migration #74', () => {
         assert.deepStrictEqual(JSON.parse(fs.readFileSync(claudePath, 'utf8')), JSON.parse(original));
         assert.strictEqual(errors.length, 0);
     });
+    test('a directory switch cannot restore Claude values or remove Codex keys in an unrelated file', async () => {
+        const firstClaude = path.join(home, 'claude', 'settings.json');
+        const firstCodex = path.join(home, 'codex', 'config.toml');
+        const original = { env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '123456' } };
+        fs.writeFileSync(firstClaude, JSON.stringify(original));
+        fs.writeFileSync(firstCodex, 'model = "keep"\n');
+        const reconcile = async (enabled: boolean) => {
+            values.set('optimizeClaudeContext', enabled);
+            values.set('optimizeCodexContext', enabled);
+            assert.strictEqual(await controller.syncClaudeOptimize(false, false), true);
+            assert.strictEqual(await controller.syncCodexOptimize(false, false), true);
+        };
+        await reconcile(true);
+        const other = path.join(home, 'other');
+        fs.mkdirSync(other);
+        const secondClaude = path.join(other, 'settings.json');
+        const secondCodex = path.join(other, 'config.toml');
+        const second = { env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '654321' } };
+        fs.writeFileSync(secondClaude, JSON.stringify(second));
+        fs.writeFileSync(secondCodex, 'model_context_window = 456789\n');
+        controller.claudeConfigDir = controller.codexHomeDir = () => other;
+        await reconcile(false);
+        assert.strictEqual(fs.readFileSync(secondClaude, 'utf8'), JSON.stringify(second));
+        assert.strictEqual(fs.readFileSync(secondCodex, 'utf8'), 'model_context_window = 456789\n');
+
+        await reconcile(true);
+        controller.claudeConfigDir = () => path.join(home, 'claude');
+        controller.codexHomeDir = () => path.join(home, 'codex');
+        await reconcile(false);
+        assert.deepStrictEqual(JSON.parse(fs.readFileSync(firstClaude, 'utf8')), original);
+        assert.doesNotMatch(fs.readFileSync(firstCodex, 'utf8'), /model_context_window/);
+        controller.claudeConfigDir = () => other;
+        assert.strictEqual(await controller.syncClaudeOptimize(false, false), true);
+        assert.deepStrictEqual(JSON.parse(fs.readFileSync(secondClaude, 'utf8')), second);
+    });
+
+    test('a workspace override cannot claim an unscoped backup from a previous version', async () => {
+        const legacy = 'otakUsage.claudeOptimizeOwnership';
+        const file = path.join(home, 'claude', 'settings.json');
+        const current = '{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"500000"}}';
+        state.set(legacy, { version: 3, phase: 'applied', filePresent: true, backup: captureClaudeOptimizeBackup('{}') });
+        fs.writeFileSync(file, current);
+        values.set('optimizeClaudeContext', false);
+        const config = controller.config();
+        controller.config = () => ({ ...config, inspect: () => ({ workspaceValue: path.dirname(file) }) });
+        assert.strictEqual(await controller.syncClaudeOptimize(false, false), true);
+        assert.strictEqual(fs.readFileSync(file, 'utf8'), current);
+        assert.ok(state.get(legacy));
+    });
+
     test('keeps providers opted out and leaves their configuration files unchanged', async () => {
         setPreviousDefaults();
         values.set('optimizeCodexContext', false);

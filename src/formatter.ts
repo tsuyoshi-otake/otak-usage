@@ -344,6 +344,12 @@ function appendAlignedRows(lines: string[], groups: string[][]): void {
     }
 }
 
+/** Logs and API labels are plain text inside a command-enabled Markdown table.
+ * Encode delimiters once at the display boundary, keeping copy/export raw. */
+function tooltipText(text: string): string {
+    return text.replace(/[\r\n]+/g, ' ').replace(/[&<>|\\`*_~\[\]$]/g, c => `&#${c.charCodeAt(0)};`);
+}
+
 function providerColumn(title: string, icon: string, view: ProviderView, i18n: I18n, updatedAt: Date): ProviderColumn {
     const header = `${icon} **${title}**`;
     if (!view.available) {
@@ -369,7 +375,7 @@ function providerColumn(title: string, icon: string, view: ProviderView, i18n: I
     const usageLines = models.map((row) => {
         const today = row.todayCost === undefined ? 'n/a' : formatCost(row.todayCost);
         const month = row.monthCost === undefined ? 'n/a' : formatCost(row.monthCost);
-        return `${row.model}: ${today} / ${month}`;
+        return `${tooltipText(row.model)}: ${today} / ${month}`;
     });
     const total = `**${i18n.t('tooltip.total')}: ${formatCost(view.summary.todayCost)} / ${formatCost(view.summary.monthCost)}**`;
     return { header, limits, usage: usageLines, total };
@@ -411,7 +417,7 @@ function limitRows(limits: ProviderLimits | undefined, now: Date, i18n: I18n, us
     const rows: string[] = [];
     for (const { fallback, window } of listedLimitWindows(limits)) {
         const used = i18n.t('tooltip.limitUsed', { pct: String(Math.round(window.usedPercent)) });
-        rows.push(`${limitWindowLabel(window, fallback)} · **${used}**${resetSuffix(window, now, i18n)}`);
+        rows.push(`${tooltipText(limitWindowLabel(window, fallback))} · **${used}**${resetSuffix(window, now, i18n)}`);
     }
     if (limits.bankedResets !== undefined) {
         const banked = `${i18n.t('tooltip.bankedResets')} · **${limits.bankedResets}**`;
@@ -420,7 +426,7 @@ function limitRows(limits: ProviderLimits | undefined, now: Date, i18n: I18n, us
     if (rows.length === 0) {
         return [];
     }
-    const plan = limits.planType ? ` (${limits.planType})` : '';
+    const plan = limits.planType ? ` (${tooltipText(limits.planType)})` : '';
     const heading = `$(dashboard) **${i18n.t('tooltip.limits')}**`;
     const title = usageUrl ? `[${heading}](${markdownOpenCommand(usageUrl)})` : heading;
     return [`${title}${plan}`, ...rows];

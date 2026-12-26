@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "generatedAtUtc": "2026-08-14T15:19:37.665Z",
-  "covered": 62,
-  "total": 62,
+  "generatedAtUtc": "2026-12-25T23:54:40.575Z",
+  "covered": 74,
+  "total": 74,
   "percent": 100,
   "missing": [],
   "conditions": [
@@ -60,6 +60,66 @@
       "id": "T-LCO-SOURCE",
       "source": "types.ts",
       "expression": "source.longContextOutput is defined",
+      "requirement": "Missing long-context counters behave as zero.",
+      "outcomes": [
+        false,
+        true
+      ]
+    },
+    {
+      "id": "T-LCR-TARGET",
+      "source": "types.ts",
+      "expression": "target.longContextCacheRead is defined",
+      "requirement": "Missing long-context counters behave as zero.",
+      "outcomes": [
+        false,
+        true
+      ]
+    },
+    {
+      "id": "T-LCR-SOURCE",
+      "source": "types.ts",
+      "expression": "source.longContextCacheRead is defined",
+      "requirement": "Missing long-context counters behave as zero.",
+      "outcomes": [
+        false,
+        true
+      ]
+    },
+    {
+      "id": "T-LCW5-TARGET",
+      "source": "types.ts",
+      "expression": "target.longContextCacheWrite5m is defined",
+      "requirement": "Missing long-context counters behave as zero.",
+      "outcomes": [
+        false,
+        true
+      ]
+    },
+    {
+      "id": "T-LCW5-SOURCE",
+      "source": "types.ts",
+      "expression": "source.longContextCacheWrite5m is defined",
+      "requirement": "Missing long-context counters behave as zero.",
+      "outcomes": [
+        false,
+        true
+      ]
+    },
+    {
+      "id": "T-LCW1-TARGET",
+      "source": "types.ts",
+      "expression": "target.longContextCacheWrite1h is defined",
+      "requirement": "Missing long-context counters behave as zero.",
+      "outcomes": [
+        false,
+        true
+      ]
+    },
+    {
+      "id": "T-LCW1-SOURCE",
+      "source": "types.ts",
+      "expression": "source.longContextCacheWrite1h is defined",
       "requirement": "Missing long-context counters behave as zero.",
       "outcomes": [
         false,
