@@ -2,6 +2,15 @@
 
 All notable changes to the "otak-usage" extension will be documented in this file.
 
+## [1.26.28] - 2026-12-26
+
+### Fixed
+
+- Refresh Usage now rebuilds only the selected log directories. Switching directories keeps Claude settings backups, Codex managed settings, and pending usage updates separate. (#89)
+- Invalid token counts are skipped without losing neighboring records. Unusual model names no longer interrupt cost calculations or disrupt the tooltip.
+- Codex keeps the latest banked reset count, including zero, when an older rollout is read again. Idle sessions trigger fewer directory scans.
+- Overlapping updates now share a single snapshot writer. An idle window that takes over scanning preserves the previous checkpoint for the next window.
+
 ## [1.26.27] - 2026-12-22
 
 ### Fixed
